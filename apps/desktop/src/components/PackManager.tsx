@@ -5,18 +5,24 @@ import { openExternalUrl } from "../adapters/tauriBridge";
 interface PackBarProps {
     activePack: EmoticonPack | null;
     activeTab: string;
+    hasPacks: boolean;
+    refreshing: boolean;
     onRenamePack: (pack: EmoticonPack, newTitle: string) => void;
     onMovePack: (delta: -1 | 1) => void;
     onRefreshPack: () => void;
+    onRefreshAll: () => void;
     onDeletePack: () => void;
 }
 
 export function PackBar({
     activePack,
     activeTab,
+    hasPacks,
+    refreshing,
     onRenamePack,
     onMovePack,
     onRefreshPack,
+    onRefreshAll,
     onDeletePack,
 }: PackBarProps) {
     const [editingTitle, setEditingTitle] = useState(false);
@@ -33,6 +39,7 @@ export function PackBar({
     };
 
     if (!activePack) {
+        const showRefreshAll = (activeTab === "recent" || activeTab === "favorites") && hasPacks;
         return (
             <div className="dc-ke-pack-bar">
                 <span className="dc-ke-pack-title">
@@ -42,6 +49,19 @@ export function PackBar({
                           ? "즐겨찾기"
                           : "새 콘 팩 등록"}
                 </span>
+                {showRefreshAll && (
+                    <div className="dc-ke-pack-actions">
+                        <button
+                            type="button"
+                            className="dc-ke-icon-btn subtle"
+                            title="모든 콘 다시 불러오기"
+                            disabled={refreshing}
+                            onClick={onRefreshAll}
+                        >
+                            <span className={refreshing ? "dc-ke-spin" : undefined}>↻</span>
+                        </button>
+                    </div>
+                )}
             </div>
         );
     }
@@ -97,11 +117,12 @@ export function PackBar({
                 </button>
                 <button
                     type="button"
-                    className="dc-ke-icon-btn"
-                    title="URL 새로고침"
+                    className="dc-ke-icon-btn subtle"
+                    title="콘 다시 불러오기"
+                    disabled={refreshing}
                     onClick={onRefreshPack}
                 >
-                    ↻
+                    <span className={refreshing ? "dc-ke-spin" : undefined}>↻</span>
                 </button>
                 <button
                     type="button"

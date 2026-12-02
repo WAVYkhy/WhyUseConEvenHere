@@ -5,6 +5,7 @@ import {
     type ResizeOption,
     type ThemeMode,
 } from "@discordcon/core";
+import { getVersion } from "@tauri-apps/api/app";
 import React, { useEffect, useState } from "react";
 
 import {
@@ -60,10 +61,14 @@ export function SettingsModal({
     const [cacheStats, setCacheStats] = useState<{ count: number; bytes: number }>({ count: 0, bytes: 0 });
     const [saving, setSaving] = useState(false);
     const [checkingUpdate, setCheckingUpdate] = useState(false);
+    const [appVersion, setAppVersion] = useState<string | null>(null);
 
     useEffect(() => {
         void setBlurSuppressed(true);
         void getCacheStats().then(setCacheStats);
+        void getVersion()
+            .then(setAppVersion)
+            .catch(() => {});
         void isAutostartEnabled()
             .then(setAutoStart)
             .catch(() => {});
@@ -216,7 +221,10 @@ export function SettingsModal({
                     <div className="dc-ke-field">
                         <label>앱 업데이트</label>
                         <div className="dc-ke-cache-row">
-                            <span>시작 시 자동으로 최신 버전을 확인합니다.</span>
+                            <span>
+                                {appVersion ? `현재 버전 v${appVersion} · ` : ""}
+                                시작 시 자동으로 최신 버전을 확인합니다.
+                            </span>
                             <button
                                 type="button"
                                 className="dc-ke-btn secondary"

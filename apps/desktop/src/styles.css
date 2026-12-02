@@ -366,6 +366,38 @@ body,
     color: var(--text-danger-hover);
 }
 
+.dc-ke-icon-btn.subtle {
+    font-size: 11px;
+    padding: 3px 5px;
+    color: var(--text-muted);
+    opacity: 0.65;
+    transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.dc-ke-icon-btn.subtle:hover:not(:disabled) {
+    opacity: 1;
+    color: var(--text-strong);
+}
+
+.dc-ke-icon-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+@keyframes dc-ke-spin {
+    from {
+        transform: rotate(0deg);
+    }
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.dc-ke-spin {
+    display: inline-block;
+    animation: dc-ke-spin 0.8s linear infinite;
+}
+
 .dc-ke-content {
     flex: 1;
     overflow-y: auto;

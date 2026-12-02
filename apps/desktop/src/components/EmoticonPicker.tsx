@@ -69,7 +69,7 @@ function PackTabThumb({
             cancelled = true;
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [pack.id, firstItem?.key]);
+    }, [pack.id, pack.lastRefreshedAt, firstItem?.key]);
 
     if (src) {
         return <img className="dc-ke-tab-thumb" src={src} alt={pack.title} />;
@@ -140,7 +140,7 @@ function EmoticonTile({
             cancelled = true;
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [visible, item.key, item.posterUrl, item.mediaUrl]);
+    }, [visible, item.key, item.posterUrl, item.mediaUrl, pack.lastRefreshedAt]);
 
     useEffect(() => {
         if (!hovered || !isAnimated) return;
@@ -162,7 +162,7 @@ function EmoticonTile({
             setIsVideoPreview(false);
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [hovered, isAnimated, item.key, item.mediaUrl, item.origUrl]);
+    }, [hovered, isAnimated, item.key, item.mediaUrl, item.origUrl, pack.lastRefreshedAt]);
 
     const activeSrc = hovered && previewSrc ? previewSrc : posterSrc;
 
@@ -230,6 +230,7 @@ export function EmoticonPicker() {
 
     const [packUrlInput, setPackUrlInput] = useState("");
     const [addingPack, setAddingPack] = useState(false);
+    const [refreshing, setRefreshing] = useState(false);
     const [addError, setAddError] = useState<string | null>(null);
 
     const [settingsOpen, setSettingsOpen] = useState(false);
@@ -445,12 +446,59 @@ export function EmoticonPicker() {
     };
 
     const handleRefreshPack = async () => {
-        if (!activePack) return;
+        if (!activePack || refreshing) return;
+        setRefreshing(true);
         try {
-            const updated = await refreshPack(tauriBridge, activePack, handlePackUpdated);
-            notify(`"${updated.title}" 팩을 새로고침했습니다.`, "success");
+            const updated = await refreshPack(tauriBridge, activePack);
+            await deleteCachedBlobsByPrefix(`${activePack.id}:`);
+            handlePackUpdated(updated);
+            notify(`"${updated.title}" 콘을 다시 불러왔습니다.`, "success");
         } catch (err) {
             notify(getErrorMessage(err, "새로고침 실패"), "error");
+        } finally {
+            setRefreshing(false);
+        }
+    };
+
+    const handleRefreshAllPacks = async () => {
+        if (refreshing || packs.length === 0) return;
+        setRefreshing(true);
+        try {
+            const results = await Promise.allSettled(
+                packs.map(pack => refreshPack(tauriBridge, pack))
+            );
+            const updatedById = new Map<string, EmoticonPack>();
+            let failCount = 0;
+
+            for (const result of results) {
+                if (result.status === "fulfilled") {
+                    updatedById.set(result.value.id, result.value);
+                    await deleteCachedBlobsByPrefix(`${result.value.id}:`);
+                } else {
+                    failCount += 1;
+                }
+            }
+
+            if (updatedById.size > 0) {
+                setPacks(prev => {
+                    const next = prev.map(p => updatedById.get(p.id) ?? p);
+                    void tauriStorage.savePacks(next);
+                    return next;
+                });
+            }
+
+            if (failCount === 0) {
+                notify("모든 콘 팩을 다시 불러왔습니다.", "success");
+            } else if (updatedById.size > 0) {
+                notify(
+                    `${updatedById.size}개 팩 새로고침 완료 (${failCount}개 실패)`,
+                    "info"
+                );
+            } else {
+                notify("새로고침 실패", "error");
+            }
+        } finally {
+            setRefreshing(false);
         }
     };
 
@@ -603,9 +651,12 @@ export function EmoticonPicker() {
                         <PackBar
                             activePack={activePack}
                             activeTab={activeTab}
+                            hasPacks={packs.length > 0}
+                            refreshing={refreshing}
                             onRenamePack={handleRenamePack}
                             onMovePack={delta => void handleMovePack(delta)}
                             onRefreshPack={() => void handleRefreshPack()}
+                            onRefreshAll={() => void handleRefreshAllPacks()}
                             onDeletePack={() => void handleDeletePack()}
                         />
                     </div>
