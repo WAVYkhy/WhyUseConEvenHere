@@ -1,5 +1,6 @@
 import {
     type AppSettings,
+    dedupeKeys,
     DEFAULT_APP_SETTINGS,
     type EmoticonMetadata,
     type EmoticonPack,
@@ -16,12 +17,44 @@ const WINDOW_SIZE_KEY = "windowSize";
 const MAX_RECENT = 40;
 
 let storePromise: Promise<Store> | null = null;
+let writeQueue: Promise<void> = Promise.resolve();
 
 function getStore(): Promise<Store> {
     if (!storePromise) {
         storePromise = load(STORE_FILE);
     }
     return storePromise;
+}
+
+function enqueueWrite(task: (store: Store) => Promise<void>): Promise<void> {
+    const next = writeQueue.then(async () => {
+        const store = await getStore();
+        await task(store);
+        await store.save();
+    });
+    writeQueue = next.catch(() => {});
+    return next;
+}
+
+function dedupePacks(packs: EmoticonPack[]): EmoticonPack[] {
+    const seenPackIds = new Set<string>();
+    const result: EmoticonPack[] = [];
+    for (const pack of packs) {
+        if (!pack || typeof pack.id !== "string" || seenPackIds.has(pack.id)) continue;
+        seenPackIds.add(pack.id);
+        const seenItemKeys = new Set<string>();
+        const items = Array.isArray(pack.items)
+            ? pack.items.filter(item => {
+                  if (!item || typeof item.key !== "string" || seenItemKeys.has(item.key)) {
+                      return false;
+                  }
+                  seenItemKeys.add(item.key);
+                  return true;
+              })
+            : [];
+        result.push(items.length === pack.items?.length ? pack : { ...pack, items });
+    }
+    return result;
 }
 
 export const tauriStorage: MetadataStorage = {
@@ -34,28 +67,25 @@ export const tauriStorage: MetadataStorage = {
         ]);
 
         return {
-            packs: Array.isArray(packs) ? packs : [],
-            recent: Array.isArray(recent) ? recent : [],
-            favorites: Array.isArray(favorites) ? favorites : [],
+            packs: Array.isArray(packs) ? dedupePacks(packs) : [],
+            recent: Array.isArray(recent) ? dedupeKeys(recent).slice(0, MAX_RECENT) : [],
+            favorites: Array.isArray(favorites) ? dedupeKeys(favorites) : [],
         };
     },
 
     async savePacks(packs: EmoticonPack[]): Promise<void> {
-        const store = await getStore();
-        await store.set(PACKS_KEY, packs);
-        await store.save();
+        const cleaned = dedupePacks(packs);
+        await enqueueWrite(store => store.set(PACKS_KEY, cleaned));
     },
 
     async saveRecent(recent: string[]): Promise<void> {
-        const store = await getStore();
-        await store.set(RECENT_KEY, recent.slice(0, MAX_RECENT));
-        await store.save();
+        const cleaned = dedupeKeys(recent).slice(0, MAX_RECENT);
+        await enqueueWrite(store => store.set(RECENT_KEY, cleaned));
     },
 
     async saveFavorites(favorites: string[]): Promise<void> {
-        const store = await getStore();
-        await store.set(FAVORITES_KEY, favorites);
-        await store.save();
+        const cleaned = dedupeKeys(favorites);
+        await enqueueWrite(store => store.set(FAVORITES_KEY, cleaned));
     },
 
     async loadSettings(): Promise<AppSettings> {
@@ -68,9 +98,7 @@ export const tauriStorage: MetadataStorage = {
     },
 
     async saveSettings(settings: AppSettings): Promise<void> {
-        const store = await getStore();
-        await store.set(SETTINGS_KEY, settings);
-        await store.save();
+        await enqueueWrite(store => store.set(SETTINGS_KEY, settings));
     },
 };
 
@@ -89,7 +117,5 @@ export async function loadWindowSize(): Promise<WindowSizePreference | null> {
 }
 
 export async function saveWindowSize(size: WindowSizePreference): Promise<void> {
-    const store = await getStore();
-    await store.set(WINDOW_SIZE_KEY, size);
-    await store.save();
+    await enqueueWrite(store => store.set(WINDOW_SIZE_KEY, size));
 }

@@ -1,9 +1,69 @@
 import type { NativeBridge } from "./bridges.js";
-import { getCachedBlob, putCachedBlob } from "./cache.js";
+import { deleteCachedBlob, getCachedBlob, putCachedBlob } from "./cache.js";
 import type { EmoticonItem, EmoticonPack, EmoticonSource } from "./types.js";
 
 const EXPIRY_BUFFER_MS = 10 * 60 * 1000;
+const MAX_CONCURRENT_MEDIA_FETCHES = 6;
+const RETRY_DELAY_MS = 350;
+
 const inflightRefreshes = new Map<string, Promise<EmoticonPack>>();
+const inflightBlobs = new Map<string, Promise<Blob>>();
+
+let activeMediaFetches = 0;
+const mediaFetchQueue: Array<() => void> = [];
+
+function runWithMediaConcurrency<T>(task: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        const execute = () => {
+            activeMediaFetches += 1;
+            task()
+                .then(resolve, reject)
+                .finally(() => {
+                    activeMediaFetches -= 1;
+                    const next = mediaFetchQueue.shift();
+                    if (next) next();
+                });
+        };
+
+        if (activeMediaFetches < MAX_CONCURRENT_MEDIA_FETCHES) {
+            execute();
+        } else {
+            mediaFetchQueue.push(execute);
+        }
+    });
+}
+
+function isValidMediaContentType(contentType: string): boolean {
+    const clean = contentType.split(";")[0].trim().toLowerCase();
+    if (!clean || clean === "application/octet-stream" || clean === "binary/octet-stream") {
+        return true;
+    }
+    return clean.startsWith("image/") || clean.startsWith("video/");
+}
+
+function looksLikeTextOrHtml(bytes: Uint8Array): boolean {
+    if (bytes.byteLength < 5) return false;
+    // Skip leading ASCII whitespace
+    let i = 0;
+    while (i < bytes.byteLength && i < 32 && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) {
+        i++;
+    }
+    if (i >= bytes.byteLength) return false;
+    // '<' (HTML/XML) or '{' (JSON error)
+    return bytes[i] === 0x3c || bytes[i] === 0x7b;
+}
+
+function dedupeItems(items: EmoticonItem[]): EmoticonItem[] {
+    const seen = new Set<string>();
+    const result: EmoticonItem[] = [];
+    for (const item of items) {
+        if (!seen.has(item.key)) {
+            seen.add(item.key);
+            result.push(item);
+        }
+    }
+    return result;
+}
 
 export function parsePackInput(input: string): { source: EmoticonSource; packId: string } | null {
     const trimmed = input.trim();
@@ -88,32 +148,34 @@ export async function fetchPackMetadata(
         const rawList = await bridge.fetchArcaPack(packId);
         let minExpiresAt: number | undefined;
 
-        const items: EmoticonItem[] = rawList.map(raw => {
-            const mediaUrl = normalizeUrl(raw.imageUrl);
-            const posterUrl = normalizeUrl(raw.poster || raw.imageUrl);
-            const origUrl = raw.orig ? normalizeUrl(raw.orig) : undefined;
-            const itemId = String(raw.id);
+        const items = dedupeItems(
+            rawList.map(raw => {
+                const mediaUrl = normalizeUrl(raw.imageUrl);
+                const posterUrl = normalizeUrl(raw.poster || raw.imageUrl);
+                const origUrl = raw.orig ? normalizeUrl(raw.orig) : undefined;
+                const itemId = String(raw.id);
 
-            const exp = extractExpiresMs(mediaUrl) ?? extractExpiresMs(posterUrl);
-            if (exp !== undefined && (minExpiresAt === undefined || exp < minExpiresAt)) {
-                minExpiresAt = exp;
-            }
+                const exp = extractExpiresMs(mediaUrl) ?? extractExpiresMs(posterUrl);
+                if (exp !== undefined && (minExpiresAt === undefined || exp < minExpiresAt)) {
+                    minExpiresAt = exp;
+                }
 
-            const ext = extractExtFromUrl(origUrl || mediaUrl);
-            const isVideo = raw.type === "video" || ext === "mp4" || ext === "webm";
+                const ext = extractExtFromUrl(origUrl || mediaUrl);
+                const isVideo = raw.type === "video" || ext === "mp4" || ext === "webm";
 
-            return {
-                id: itemId,
-                key: `${id}:${itemId}`,
-                source: "arca",
-                packId,
-                mediaUrl,
-                posterUrl,
-                origUrl,
-                type: isVideo ? "video" : "image",
-                ext,
-            };
-        });
+                return {
+                    id: itemId,
+                    key: `${id}:${itemId}`,
+                    source: "arca" as const,
+                    packId,
+                    mediaUrl,
+                    posterUrl,
+                    origUrl,
+                    type: isVideo ? ("video" as const) : ("image" as const),
+                    ext,
+                };
+            })
+        );
 
         return {
             id,
@@ -132,22 +194,24 @@ export async function fetchPackMetadata(
     const infoTitle = rawDc.info?.title?.trim();
     const detailList = rawDc.detail ?? [];
 
-    const items: EmoticonItem[] = detailList.map(d => {
-        const itemId = String(d.idx);
-        const mediaUrl = `https://dcimg5.dcinside.com/dccon.php?no=${encodeURIComponent(d.path)}`;
-        const ext = d.ext?.toLowerCase();
-        return {
-            id: itemId,
-            key: `${id}:${itemId}`,
-            source: "dc",
-            packId,
-            title: d.title?.trim() || undefined,
-            mediaUrl,
-            posterUrl: mediaUrl,
-            type: ext === "mp4" ? "video" : "image",
-            ext,
-        };
-    });
+    const items = dedupeItems(
+        detailList.map(d => {
+            const itemId = String(d.idx);
+            const mediaUrl = `https://dcimg5.dcinside.com/dccon.php?no=${encodeURIComponent(d.path)}`;
+            const ext = d.ext?.toLowerCase();
+            return {
+                id: itemId,
+                key: `${id}:${itemId}`,
+                source: "dc" as const,
+                packId,
+                title: d.title?.trim() || undefined,
+                mediaUrl,
+                posterUrl: mediaUrl,
+                type: ext === "mp4" ? ("video" as const) : ("image" as const),
+                ext,
+            };
+        })
+    );
 
     const mainImgPath = rawDc.info?.main_img_path;
     const thumbnailUrl = mainImgPath
@@ -193,6 +257,30 @@ export async function refreshPack(
     return promise;
 }
 
+async function fetchMediaWithRetry(
+    bridge: NativeBridge,
+    url: string,
+    source: EmoticonSource
+) {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const res = await runWithMediaConcurrency(() => bridge.fetchMedia(url, source));
+            if (attempt === 0 && (res.status === 429 || res.status >= 500)) {
+                await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+                continue;
+            }
+            return res;
+        } catch (err) {
+            lastError = err;
+            if (attempt === 0) {
+                await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+            }
+        }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "미디어 다운로드 실패"));
+}
+
 export async function fetchMediaBlob(
     bridge: NativeBridge,
     item: EmoticonItem,
@@ -215,13 +303,13 @@ export async function fetchMediaBlob(
     };
 
     let targetUrl = pickUrl(activeItem);
-    let res = await bridge.fetchMedia(targetUrl, activeItem.source);
+    let res = await fetchMediaWithRetry(bridge, targetUrl, activeItem.source);
 
     if ((res.status === 403 || res.status === 410) && activePack.source === "arca") {
         activePack = await refreshPack(bridge, activePack, onPackUpdated);
         activeItem = activePack.items.find(i => i.id === item.id) ?? activeItem;
         targetUrl = pickUrl(activeItem);
-        res = await bridge.fetchMedia(targetUrl, activeItem.source);
+        res = await fetchMediaWithRetry(bridge, targetUrl, activeItem.source);
     }
 
     if (res.status < 200 || res.status >= 300 || res.data.byteLength === 0) {
@@ -230,8 +318,16 @@ export async function fetchMediaBlob(
 
     const contentType = res.contentType || "application/octet-stream";
     const bytes = new Uint8Array(res.data);
+    if (!isValidMediaContentType(contentType) || looksLikeTextOrHtml(bytes)) {
+        throw new Error(`유효하지 않은 미디어 응답 (${contentType})`);
+    }
+
     const blob = new Blob([bytes], { type: contentType });
     return { blob, contentType, pack: activePack };
+}
+
+export async function invalidateCachedThumbnail(itemKey: string): Promise<void> {
+    await deleteCachedBlob(`thumb:${itemKey}`);
 }
 
 export async function getOrFetchThumbnailBlob(
@@ -241,12 +337,27 @@ export async function getOrFetchThumbnailBlob(
     onPackUpdated?: (updated: EmoticonPack) => void
 ): Promise<Blob> {
     const cacheKey = `thumb:${item.key}`;
-    const cached = await getCachedBlob(cacheKey);
-    if (cached && cached.size > 0) return cached;
+    const existing = inflightBlobs.get(cacheKey);
+    if (existing) return existing;
 
-    const { blob } = await fetchMediaBlob(bridge, item, pack, "poster", onPackUpdated);
-    await putCachedBlob(cacheKey, blob);
-    return blob;
+    const promise = (async () => {
+        const cached = await getCachedBlob(cacheKey);
+        if (cached && cached.size > 0 && isValidMediaContentType(cached.type)) {
+            return cached;
+        }
+        if (cached) {
+            await deleteCachedBlob(cacheKey);
+        }
+
+        const { blob } = await fetchMediaBlob(bridge, item, pack, "poster", onPackUpdated);
+        await putCachedBlob(cacheKey, blob);
+        return blob;
+    })().finally(() => {
+        inflightBlobs.delete(cacheKey);
+    });
+
+    inflightBlobs.set(cacheKey, promise);
+    return promise;
 }
 
 export async function getOrFetchPreviewBlob(
@@ -257,10 +368,25 @@ export async function getOrFetchPreviewBlob(
 ): Promise<Blob> {
     const kind = item.origUrl ? "orig" : "media";
     const cacheKey = `preview:${item.key}:${kind}`;
-    const cached = await getCachedBlob(cacheKey);
-    if (cached && cached.size > 0) return cached;
+    const existing = inflightBlobs.get(cacheKey);
+    if (existing) return existing;
 
-    const { blob } = await fetchMediaBlob(bridge, item, pack, kind, onPackUpdated);
-    await putCachedBlob(cacheKey, blob);
-    return blob;
+    const promise = (async () => {
+        const cached = await getCachedBlob(cacheKey);
+        if (cached && cached.size > 0 && isValidMediaContentType(cached.type)) {
+            return cached;
+        }
+        if (cached) {
+            await deleteCachedBlob(cacheKey);
+        }
+
+        const { blob } = await fetchMediaBlob(bridge, item, pack, kind, onPackUpdated);
+        await putCachedBlob(cacheKey, blob);
+        return blob;
+    })().finally(() => {
+        inflightBlobs.delete(cacheKey);
+    });
+
+    inflightBlobs.set(cacheKey, promise);
+    return promise;
 }

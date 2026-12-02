@@ -8,6 +8,7 @@ import {
     fetchPackMetadata,
     getOrFetchPreviewBlob,
     getOrFetchThumbnailBlob,
+    invalidateCachedThumbnail,
     parsePackInput,
     prepareEmoticonForUpload,
     refreshPack,
@@ -67,9 +68,10 @@ function PackTabThumb({
 
         return () => {
             cancelled = true;
+            setSrc(null);
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [pack.id, pack.lastRefreshedAt, firstItem?.key]);
+    }, [pack.id, pack.lastRefreshedAt, firstItem?.key, onPackUpdated]);
 
     if (src) {
         return <img className="dc-ke-tab-thumb" src={src} alt={pack.title} />;
@@ -77,7 +79,7 @@ function PackTabThumb({
     return <span style={{ fontSize: 12, fontWeight: 700 }}>{pack.title.slice(0, 2)}</span>;
 }
 
-function EmoticonTile({
+const EmoticonTile = React.memo(function EmoticonTile({
     item,
     pack,
     isFavorite,
@@ -98,14 +100,36 @@ function EmoticonTile({
     const [visible, setVisible] = useState(false);
     const [hovered, setHovered] = useState(false);
     const [posterSrc, setPosterSrc] = useState<string | null>(null);
+    const [posterIsVideo, setPosterIsVideo] = useState(false);
     const [previewSrc, setPreviewSrc] = useState<string | null>(null);
     const [isVideoPreview, setIsVideoPreview] = useState(false);
     const [failed, setFailed] = useState(false);
+    const [retryCount, setRetryCount] = useState(0);
+    const autoRetriedRef = useRef(false);
     const isAnimated = item.type === "video" || item.ext === "gif" || item.ext === "webp";
+
+    useEffect(() => {
+        autoRetriedRef.current = false;
+        setRetryCount(0);
+    }, [item.key, pack.lastRefreshedAt]);
 
     useEffect(() => {
         const el = tileRef.current;
         if (!el) return;
+
+        let active = true;
+        const markVisibleIfInView = () => {
+            if (!active) return;
+            const rect = el.getBoundingClientRect();
+            if (
+                rect.width > 0 &&
+                rect.height > 0 &&
+                rect.bottom >= -120 &&
+                rect.top <= window.innerHeight + 120
+            ) {
+                setVisible(true);
+            }
+        };
 
         const observer = new IntersectionObserver(
             entries => {
@@ -117,7 +141,19 @@ function EmoticonTile({
             { rootMargin: "120px" }
         );
         observer.observe(el);
-        return () => observer.disconnect();
+        markVisibleIfInView();
+
+        // Re-check when the hidden Tauri overlay window becomes visible/focused.
+        const onWindowReveal = () => markVisibleIfInView();
+        window.addEventListener("focus", onWindowReveal);
+        document.addEventListener("visibilitychange", onWindowReveal);
+
+        return () => {
+            active = false;
+            observer.disconnect();
+            window.removeEventListener("focus", onWindowReveal);
+            document.removeEventListener("visibilitychange", onWindowReveal);
+        };
     }, [item.key]);
 
     useEffect(() => {
@@ -130,6 +166,7 @@ function EmoticonTile({
             .then(blob => {
                 if (cancelled) return;
                 objectUrl = URL.createObjectURL(blob);
+                setPosterIsVideo(blob.type.startsWith("video/"));
                 setPosterSrc(objectUrl);
             })
             .catch(() => {
@@ -138,9 +175,11 @@ function EmoticonTile({
 
         return () => {
             cancelled = true;
+            setPosterSrc(null);
+            setPosterIsVideo(false);
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [visible, item.key, item.posterUrl, item.mediaUrl, pack.lastRefreshedAt]);
+    }, [visible, item.key, item.posterUrl, item.mediaUrl, pack.lastRefreshedAt, retryCount, onPackUpdated]);
 
     useEffect(() => {
         if (!hovered || !isAnimated) return;
@@ -162,9 +201,31 @@ function EmoticonTile({
             setIsVideoPreview(false);
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [hovered, isAnimated, item.key, item.mediaUrl, item.origUrl, pack.lastRefreshedAt]);
+    }, [hovered, isAnimated, item.key, item.mediaUrl, item.origUrl, pack.lastRefreshedAt, onPackUpdated]);
 
-    const activeSrc = hovered && previewSrc ? previewSrc : posterSrc;
+    const handlePosterError = () => {
+        if (hovered && previewSrc) {
+            setPreviewSrc(null);
+            setIsVideoPreview(false);
+            return;
+        }
+        if (!autoRetriedRef.current) {
+            autoRetriedRef.current = true;
+            setPosterSrc(null);
+            setPosterIsVideo(false);
+            void invalidateCachedThumbnail(item.key).finally(() => {
+                setRetryCount(c => c + 1);
+            });
+            return;
+        }
+        setPosterSrc(null);
+        setPosterIsVideo(false);
+        setFailed(true);
+    };
+
+    const showingPreview = Boolean(hovered && previewSrc);
+    const activeSrc = showingPreview ? previewSrc : posterSrc;
+    const renderAsVideo = showingPreview ? isVideoPreview : posterIsVideo;
 
     return (
         <div
@@ -173,17 +234,23 @@ function EmoticonTile({
             title={item.title || `${pack.title} #${item.id}`}
             onMouseEnter={() => setHovered(true)}
             onMouseLeave={() => setHovered(false)}
-            onClick={() => onSelect(item, pack)}
+            onClick={() => {
+                if (failed) {
+                    setRetryCount(c => c + 1);
+                }
+                onSelect(item, pack);
+            }}
         >
             {activeSrc ? (
-                hovered && previewSrc && isVideoPreview ? (
+                renderAsVideo ? (
                     <video
                         className="dc-ke-item-img"
                         src={activeSrc}
-                        autoPlay
+                        autoPlay={showingPreview}
                         loop
                         muted
                         playsInline
+                        onError={handlePosterError}
                     />
                 ) : (
                     <img
@@ -191,6 +258,7 @@ function EmoticonTile({
                         src={activeSrc}
                         alt={item.title || item.id}
                         draggable={false}
+                        onError={handlePosterError}
                     />
                 )
             ) : (
@@ -214,7 +282,7 @@ function EmoticonTile({
             </button>
         </div>
     );
-}
+});
 
 export function EmoticonPicker() {
     const [packs, setPacks] = useState<EmoticonPack[]>([]);
@@ -227,6 +295,9 @@ export function EmoticonPicker() {
     const [search, setSearch] = useState("");
     const [resizeSize, setResizeSize] = useState<ResizeOption>(120);
     const [busyKey, setBusyKey] = useState<string | null>(null);
+    const busyKeyRef = useRef<string | null>(null);
+    const resizeSizeRef = useRef<ResizeOption>(120);
+    resizeSizeRef.current = resizeSize;
 
     const [packUrlInput, setPackUrlInput] = useState("");
     const [addingPack, setAddingPack] = useState(false);
@@ -381,46 +452,56 @@ export function EmoticonPicker() {
         }
     };
 
-    const handleSelectEmoticon = async (item: EmoticonItem, pack: EmoticonPack) => {
-        if (busyKey) return;
-        setBusyKey(item.key);
-        try {
-            const { blob, ext } = await prepareEmoticonForUpload(
-                tauriBridge,
-                item,
-                pack,
-                resizeSize,
-                handlePackUpdated
-            );
+    const handleSelectEmoticon = useCallback(
+        async (item: EmoticonItem, pack: EmoticonPack) => {
+            if (busyKeyRef.current) return;
+            busyKeyRef.current = item.key;
+            setBusyKey(item.key);
+            try {
+                const currentResize = resizeSizeRef.current;
+                const { blob, ext } = await prepareEmoticonForUpload(
+                    tauriBridge,
+                    item,
+                    pack,
+                    currentResize,
+                    handlePackUpdated
+                );
 
-            await copyMediaToClipboard(
-                {
-                    source: item.source,
-                    packId: item.packId,
-                    itemId: item.id,
-                    resize: resizeSize,
-                    ext,
-                },
-                blob
-            );
+                await copyMediaToClipboard(
+                    {
+                        source: item.source,
+                        packId: item.packId,
+                        itemId: item.id,
+                        resize: currentResize,
+                        ext,
+                    },
+                    blob
+                );
 
-            const nextRecent = addRecentKey(recent, item.key);
-            setRecent(nextRecent);
-            await tauriStorage.saveRecent(nextRecent);
+                setRecent(prev => {
+                    const nextRecent = addRecentKey(prev, item.key);
+                    void tauriStorage.saveRecent(nextRecent);
+                    return nextRecent;
+                });
 
-            notify("붙여넣기 완료!", "success");
-        } catch (err) {
-            notify(getErrorMessage(err, "붙여넣기 실패"), "error");
-        } finally {
-            setBusyKey(null);
-        }
-    };
+                notify("붙여넣기 완료!", "success");
+            } catch (err) {
+                notify(getErrorMessage(err, "붙여넣기 실패"), "error");
+            } finally {
+                busyKeyRef.current = null;
+                setBusyKey(null);
+            }
+        },
+        [handlePackUpdated, notify]
+    );
 
-    const handleToggleFavorite = async (key: string) => {
-        const next = toggleFavoriteKey(favorites, key);
-        setFavorites(next);
-        await tauriStorage.saveFavorites(next);
-    };
+    const handleToggleFavorite = useCallback((key: string) => {
+        setFavorites(prev => {
+            const next = toggleFavoriteKey(prev, key);
+            void tauriStorage.saveFavorites(next);
+            return next;
+        });
+    }, []);
 
     const activePack = packs.find(p => p.id === activeTab) ?? null;
 
@@ -437,10 +518,25 @@ export function EmoticonPicker() {
 
     const handleDeletePack = async () => {
         if (!activePack) return;
+        const prefix = `${activePack.id}:`;
         const next = packs.filter(p => p.id !== activePack.id);
         setPacks(next);
         await tauriStorage.savePacks(next);
-        await deleteCachedBlobsByPrefix(`${activePack.id}:`);
+        setFavorites(prev => {
+            const cleaned = prev.filter(k => !k.startsWith(prefix));
+            if (cleaned.length !== prev.length) {
+                void tauriStorage.saveFavorites(cleaned);
+            }
+            return cleaned;
+        });
+        setRecent(prev => {
+            const cleaned = prev.filter(k => !k.startsWith(prefix));
+            if (cleaned.length !== prev.length) {
+                void tauriStorage.saveRecent(cleaned);
+            }
+            return cleaned;
+        });
+        await deleteCachedBlobsByPrefix(prefix);
         setActiveTab(next[0]?.id ?? "add");
         notify(`"${activePack.title}" 팩을 삭제했습니다.`, "info");
     };
@@ -520,6 +616,8 @@ export function EmoticonPicker() {
         await tauriStorage.saveSettings(next);
     };
 
+    const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
+
     const visibleEntries = useMemo(() => {
         const q = search.trim().toLowerCase();
         let list: Array<{ item: EmoticonItem; pack: EmoticonPack }> = [];
@@ -536,8 +634,17 @@ export function EmoticonPicker() {
             list = activePack.items.map(item => ({ item, pack: activePack }));
         }
 
-        if (!q) return list;
-        return list.filter(
+        const seen = new Set<string>();
+        const deduped: Array<{ item: EmoticonItem; pack: EmoticonPack }> = [];
+        for (const entry of list) {
+            if (!seen.has(entry.item.key)) {
+                seen.add(entry.item.key);
+                deduped.push(entry);
+            }
+        }
+
+        if (!q) return deduped;
+        return deduped.filter(
             ({ item, pack }) =>
                 (item.title?.toLowerCase().includes(q) ?? false) ||
                 pack.title.toLowerCase().includes(q) ||
@@ -696,7 +803,7 @@ export function EmoticonPicker() {
                                         key={item.key}
                                         item={item}
                                         pack={pack}
-                                        isFavorite={favorites.includes(item.key)}
+                                        isFavorite={favoriteSet.has(item.key)}
                                         isBusy={busyKey === item.key}
                                         onSelect={handleSelectEmoticon}
                                         onToggleFavorite={handleToggleFavorite}
