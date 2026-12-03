@@ -14,6 +14,7 @@ description: Build, verify, version-bump, and release DiscordConApp (여기서�
   ```
 
 ## Version Bump & Release Checklist
+- **SemVer monotonicity (critical for auto-updater)**: `tauri-plugin-updater` compares versions using SemVer integer segments (`MAJOR.MINOR.PATCH`), not decimal floats. Always check `gh release list -L 5` before bumping so the new version is strictly greater in SemVer than the highest released tag (e.g., after `0.1.61`, `0.1.7` is treated as *older* because `61 > 7`, breaking auto-update; use `0.1.62+` or bump `MINOR`/`MAJOR`).
 1. Update the version string in all 4 files:
    - `package.json`
    - `apps/desktop/package.json`
