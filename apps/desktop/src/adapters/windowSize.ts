@@ -1,5 +1,6 @@
 import { currentMonitor, getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 
+import { isTauriRuntime } from "./tauriBridge";
 import { loadWindowSize, saveWindowSize } from "./tauriStorage";
 
 export const MIN_WINDOW_WIDTH = 340;
@@ -17,6 +18,7 @@ function clampDimension(value: number, min: number, max: number): number {
  * and clamped to the work area of the monitor the window currently lives on.
  */
 export async function applySavedWindowSize(): Promise<void> {
+    if (!isTauriRuntime()) return;
     const saved = await loadWindowSize();
     if (!saved) return;
 
@@ -41,6 +43,7 @@ export async function applySavedWindowSize(): Promise<void> {
 
 /** Starts a native resize drag from the bottom-right corner grip. */
 export async function beginResizeDrag(): Promise<void> {
+    if (!isTauriRuntime()) return;
     await getCurrentWindow().startResizeDragging("SouthEast");
 }
 
@@ -49,6 +52,9 @@ export async function beginResizeDrag(): Promise<void> {
  * Returns an unsubscribe function.
  */
 export function startWindowSizeTracking(): () => void {
+    if (!isTauriRuntime()) {
+        return () => {};
+    }
     const win = getCurrentWindow();
     let timer: number | null = null;
     let disposed = false;

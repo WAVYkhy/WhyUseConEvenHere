@@ -1,6 +1,8 @@
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 
+import { isTauriRuntime } from "./tauriBridge";
+
 export interface AutoUpdateOptions {
     silent?: boolean;
     onStatus?: (message: string, variant?: "info" | "success" | "error") => void;
@@ -13,6 +15,12 @@ export interface AutoUpdateOptions {
  */
 export async function checkAndAutoInstallUpdate(options: AutoUpdateOptions = {}): Promise<boolean> {
     const { silent = true, onStatus } = options;
+    if (!isTauriRuntime()) {
+        if (!silent) {
+            onStatus?.("브라우저 미리보기에서는 업데이트를 확인할 수 없습니다.", "info");
+        }
+        return false;
+    }
     try {
         const update = await check();
         if (!update) {

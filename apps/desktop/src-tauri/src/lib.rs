@@ -8,6 +8,9 @@ use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use autostart::{is_autostart_enabled, set_autostart};
+use commands::arca_auth::{
+    get_arca_login_status, load_arca_session, logout_arca, open_arca_login, ArcaSessionState,
+};
 use commands::clipboard::{cleanup_staging_dir, copy_media_to_clipboard};
 use commands::network::{fetch_arca_pack, fetch_dc_pack, fetch_media, open_external_url};
 use window::{hide_overlay_window, set_blur_suppressed, show_overlay_at_cursor, toggle_overlay, WindowGuardState};
@@ -45,6 +48,7 @@ fn register_overlay_shortcut(
 pub fn run() {
     tauri::Builder::default()
         .manage(WindowGuardState::default())
+        .manage(ArcaSessionState::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_overlay_at_cursor(app);
         }))
@@ -55,6 +59,7 @@ pub fn run() {
         .setup(|app| {
             cleanup_staging_dir();
             autostart::migrate_legacy_run_key();
+            load_arca_session(app.handle());
             tray::setup_tray(app.handle())?;
 
             // Register default Alt+E shortcut on startup; frontend will re-sync saved shortcut if customized.
@@ -73,12 +78,20 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            if let WindowEvent::Focused(false) = event {
-                let state = window.state::<WindowGuardState>();
-                if !state.suppress_blur.load(Ordering::SeqCst) {
-                    state.record_blur();
-                    let _ = window.hide();
+            match event {
+                WindowEvent::Focused(false) => {
+                    let state = window.state::<WindowGuardState>();
+                    if !state.suppress_blur.load(Ordering::SeqCst) {
+                        state.record_blur();
+                        let _ = window.hide();
+                    }
                 }
+                WindowEvent::Destroyed => {
+                    if let Some(arca_win) = window.app_handle().get_webview_window("arca-login") {
+                        let _ = arca_win.destroy();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -92,6 +105,9 @@ pub fn run() {
             open_external_url,
             is_autostart_enabled,
             set_autostart,
+            open_arca_login,
+            get_arca_login_status,
+            logout_arca,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -7,6 +7,7 @@ import {
     type MetadataStorage,
 } from "@discordcon/core";
 import { load, type Store } from "@tauri-apps/plugin-store";
+import { isTauriRuntime } from "./tauriBridge";
 
 const STORE_FILE = "store.json";
 const PACKS_KEY = "packs";
@@ -57,8 +58,35 @@ function dedupePacks(packs: EmoticonPack[]): EmoticonPack[] {
     return result;
 }
 
+function readBrowserJson<T>(key: string): T | null {
+    try {
+        const raw = localStorage.getItem(`discordcon:${key}`);
+        return raw ? (JSON.parse(raw) as T) : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeBrowserJson(key: string, value: unknown): void {
+    try {
+        localStorage.setItem(`discordcon:${key}`, JSON.stringify(value));
+    } catch {
+        // Ignore storage errors in preview mode.
+    }
+}
+
 export const tauriStorage: MetadataStorage = {
     async loadMetadata(): Promise<EmoticonMetadata> {
+        if (!isTauriRuntime()) {
+            const packs = readBrowserJson<EmoticonPack[]>(PACKS_KEY);
+            const recent = readBrowserJson<string[]>(RECENT_KEY);
+            const favorites = readBrowserJson<string[]>(FAVORITES_KEY);
+            return {
+                packs: Array.isArray(packs) ? dedupePacks(packs) : [],
+                recent: Array.isArray(recent) ? dedupeKeys(recent).slice(0, MAX_RECENT) : [],
+                favorites: Array.isArray(favorites) ? dedupeKeys(favorites) : [],
+            };
+        }
         const store = await getStore();
         const [packs, recent, favorites] = await Promise.all([
             store.get<EmoticonPack[]>(PACKS_KEY),
@@ -75,20 +103,39 @@ export const tauriStorage: MetadataStorage = {
 
     async savePacks(packs: EmoticonPack[]): Promise<void> {
         const cleaned = dedupePacks(packs);
+        if (!isTauriRuntime()) {
+            writeBrowserJson(PACKS_KEY, cleaned);
+            return;
+        }
         await enqueueWrite(store => store.set(PACKS_KEY, cleaned));
     },
 
     async saveRecent(recent: string[]): Promise<void> {
         const cleaned = dedupeKeys(recent).slice(0, MAX_RECENT);
+        if (!isTauriRuntime()) {
+            writeBrowserJson(RECENT_KEY, cleaned);
+            return;
+        }
         await enqueueWrite(store => store.set(RECENT_KEY, cleaned));
     },
 
     async saveFavorites(favorites: string[]): Promise<void> {
         const cleaned = dedupeKeys(favorites);
+        if (!isTauriRuntime()) {
+            writeBrowserJson(FAVORITES_KEY, cleaned);
+            return;
+        }
         await enqueueWrite(store => store.set(FAVORITES_KEY, cleaned));
     },
 
     async loadSettings(): Promise<AppSettings> {
+        if (!isTauriRuntime()) {
+            const saved = readBrowserJson<Partial<AppSettings>>(SETTINGS_KEY);
+            return {
+                ...DEFAULT_APP_SETTINGS,
+                ...(saved ?? {}),
+            };
+        }
         const store = await getStore();
         const saved = await store.get<Partial<AppSettings>>(SETTINGS_KEY);
         return {
@@ -98,6 +145,10 @@ export const tauriStorage: MetadataStorage = {
     },
 
     async saveSettings(settings: AppSettings): Promise<void> {
+        if (!isTauriRuntime()) {
+            writeBrowserJson(SETTINGS_KEY, settings);
+            return;
+        }
         await enqueueWrite(store => store.set(SETTINGS_KEY, settings));
     },
 };
@@ -108,6 +159,7 @@ export interface WindowSizePreference {
 }
 
 export async function loadWindowSize(): Promise<WindowSizePreference | null> {
+    if (!isTauriRuntime()) return null;
     const store = await getStore();
     const saved = await store.get<Partial<WindowSizePreference>>(WINDOW_SIZE_KEY);
     if (!saved || typeof saved.width !== "number" || typeof saved.height !== "number") {
@@ -117,5 +169,6 @@ export async function loadWindowSize(): Promise<WindowSizePreference | null> {
 }
 
 export async function saveWindowSize(size: WindowSizePreference): Promise<void> {
+    if (!isTauriRuntime()) return;
     await enqueueWrite(store => store.set(WINDOW_SIZE_KEY, size));
 }

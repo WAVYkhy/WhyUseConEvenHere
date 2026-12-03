@@ -21,6 +21,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
     copyMediaToClipboard,
     hideOverlayWindow,
+    isTauriRuntime,
     registerOverlayShortcut,
     tauriBridge,
 } from "../adapters/tauriBridge";
@@ -304,7 +305,9 @@ export function EmoticonPicker() {
     const [refreshing, setRefreshing] = useState(false);
     const [addError, setAddError] = useState<string | null>(null);
 
-    const [settingsOpen, setSettingsOpen] = useState(false);
+    const [settingsOpen, setSettingsOpen] = useState(
+        () => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("settings") === "1"
+    );
     const [toast, setToast] = useState<ToastState | null>(null);
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const toastTimerRef = useRef<number | null>(null);
@@ -374,27 +377,30 @@ export function EmoticonPicker() {
         const onKeyDown = (e: KeyboardEvent) => {
             if (e.key === "Escape") {
                 if (settingsOpen) {
-                    setSettingsOpen(false);
-                } else {
-                    void hideOverlayWindow();
+                    return;
                 }
+                void hideOverlayWindow();
             }
         };
         window.addEventListener("focus", onWindowFocus);
         window.addEventListener("keydown", onKeyDown);
 
-        const unlistenSettings = listen("open-settings", () => {
-            setSettingsOpen(true);
-        });
-        const unlistenShortcutErr = listen<string>("shortcut-error", event => {
-            notify(event.payload, "error");
-        });
+        const unlistenSettings = isTauriRuntime()
+            ? listen("open-settings", () => {
+                  setSettingsOpen(true);
+              })
+            : null;
+        const unlistenShortcutErr = isTauriRuntime()
+            ? listen<string>("shortcut-error", event => {
+                  notify(event.payload, "error");
+              })
+            : null;
 
         return () => {
             window.removeEventListener("focus", onWindowFocus);
             window.removeEventListener("keydown", onKeyDown);
-            void unlistenSettings.then(fn => fn());
-            void unlistenShortcutErr.then(fn => fn());
+            void unlistenSettings?.then(fn => fn());
+            void unlistenShortcutErr?.then(fn => fn());
         };
     }, [settingsOpen, notify]);
 

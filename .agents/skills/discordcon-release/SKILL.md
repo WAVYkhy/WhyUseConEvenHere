@@ -1,0 +1,28 @@
+---
+name: discordcon-release
+description: Build, verify, version-bump, and release DiscordConApp (여기서까지콘을써야겠냐) via GitHub Actions tag push.
+---
+
+# DiscordConApp Release & Build Workflow
+
+## Build & Test Commands
+- **TypeScript + Vite build**: Run `pnpm -r build` (instead of `pnpm build`, which can trigger `ERR_PNPM_IGNORED_BUILDS` for `esbuild` in pnpm v10).
+- **Local release binary (without installer)**: Run `pnpm --filter @discordcon/desktop tauri build --no-bundle`. Do **not** run `cargo build --release` directly — without `tauri/custom-protocol`, the resulting binary still points at `devUrl` (`http://localhost:1420`) and fails with `ERR_CONNECTION_REFUSED` when the dev server is off.
+- **Rust tests** (also updates `Cargo.lock` after version bump):
+  ```powershell
+  cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+  ```
+
+## Version Bump & Release Checklist
+1. Update the version string in all 4 files:
+   - `package.json`
+   - `apps/desktop/package.json`
+   - `apps/desktop/src-tauri/Cargo.toml`
+   - `apps/desktop/src-tauri/tauri.conf.json`
+2. Run `pnpm -r build` and `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` to verify both packages and sync `apps/desktop/src-tauri/Cargo.lock`.
+3. Stage the intended tracked files (watch out for untracked local files like `CON.ai` before staging), commit, create tag `v<version>`, and push both `main` and the tag:
+   ```powershell
+   git tag v<version>
+   git push origin main v<version>
+   ```
+   Pushing `v*` triggers `.github/workflows/release.yml` (`tauri-apps/tauri-action`) to build the signed NSIS installer and updater `latest.json`.

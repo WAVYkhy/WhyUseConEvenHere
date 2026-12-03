@@ -1,7 +1,7 @@
 use crate::window::{show_overlay_at_cursor, toggle_overlay};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     let open_item = MenuItem::with_id(app, "open_picker", "피커 열기", true, None::<&str>)?;
@@ -22,6 +22,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                 let _ = app.emit("open-settings", ());
             }
             "quit" => {
+                if let Some(arca_win) = app.get_webview_window("arca-login") {
+                    let _ = arca_win.destroy();
+                }
                 app.exit(0);
             }
             _ => {}

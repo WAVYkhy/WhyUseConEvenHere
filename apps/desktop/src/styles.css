@@ -569,6 +569,18 @@ body,
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.dc-ke-btn:focus-visible,
+.dc-ke-icon-btn:focus-visible,
+.dc-ke-select:focus-visible,
+.dc-ke-input:focus-visible,
+.dc-ke-field.row input[type="checkbox"]:focus-visible,
+.dc-ke-modal-body:focus-visible {
+    outline: 2px solid #5865f2;
+    outline-offset: 2px;
 }
 
 .dc-ke-btn:hover {
@@ -607,6 +619,7 @@ body,
     bottom: 12px;
     left: 50%;
     transform: translateX(-50%);
+    max-width: calc(100% - 24px);
     padding: 7px 14px;
     border-radius: 6px;
     font-size: 12px;
@@ -616,7 +629,14 @@ body,
     border: 1px solid var(--border-toast);
     box-shadow: var(--shadow-toast);
     z-index: 40;
-    white-space: nowrap;
+    white-space: normal;
+    text-align: center;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+}
+
+.dc-ke-modal-backdrop ~ .dc-ke-toast {
+    bottom: 64px;
 }
 
 .dc-ke-resize-grip {
@@ -656,6 +676,7 @@ body,
 .dc-ke-modal-backdrop {
     position: absolute;
     inset: 0;
+    padding: 12px;
     background: var(--bg-backdrop);
     display: flex;
     align-items: center;
@@ -664,7 +685,8 @@ body,
 }
 
 .dc-ke-modal {
-    width: 360px;
+    width: min(380px, 100%);
+    max-height: 100%;
     background: var(--bg-shell);
     border: 1px solid var(--border-modal);
     border-radius: 8px;
@@ -677,9 +699,11 @@ body,
 .dc-ke-modal-header {
     padding: 12px 14px;
     background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-divider);
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-shrink: 0;
 }
 
 .dc-ke-modal-header h3 {
@@ -693,6 +717,24 @@ body,
     display: flex;
     flex-direction: column;
     gap: 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.dc-ke-modal .dc-ke-input,
+.dc-ke-modal .dc-ke-select {
+    height: 32px;
+    font-size: 13px;
+}
+
+.dc-ke-field.row input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: #5865f2;
+    cursor: pointer;
+    flex-shrink: 0;
 }
 
 .dc-ke-field {
@@ -717,10 +759,30 @@ body,
     gap: 8px;
 }
 
+.dc-ke-cache-row {
+    flex-wrap: wrap;
+}
+
+.dc-ke-row-desc {
+    flex: 1 1 160px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.4;
+}
+
+.dc-ke-btn-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
 .dc-ke-modal-footer {
     padding: 10px 14px;
     background: var(--bg-subtle);
+    border-top: 1px solid var(--border-divider);
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    flex-shrink: 0;
 }

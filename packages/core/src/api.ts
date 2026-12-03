@@ -134,6 +134,29 @@ function extractExpiresMs(url: string): number | undefined {
     }
 }
 
+function resolvePackTitle(
+    source: EmoticonSource,
+    packId: string,
+    existingTitle?: string,
+    fetchedTitle?: string | null
+): string {
+    const fallbackTitle = source === "arca" ? `아카콘 #${packId}` : `디시콘 #${packId}`;
+    const trimmedExisting = existingTitle?.trim();
+    const trimmedFetched = fetchedTitle?.trim();
+    const defaultRegex =
+        source === "arca" ? /^아카콘\s*#\s*0*(\d+)$/ : /^디시콘\s*#\s*0*(\d+)$/;
+    const defaultMatch = trimmedExisting?.match(defaultRegex);
+    const isDefaultTitle =
+        !trimmedExisting ||
+        trimmedExisting === fallbackTitle ||
+        defaultMatch != null;
+
+    if (!isDefaultTitle && trimmedExisting !== undefined) {
+        return trimmedExisting;
+    }
+    return trimmedFetched || fallbackTitle;
+}
+
 export async function fetchPackMetadata(
     bridge: NativeBridge,
     source: EmoticonSource,
@@ -145,7 +168,9 @@ export async function fetchPackMetadata(
     const id = `${source}:${packId}`;
 
     if (source === "arca") {
-        const rawList = await bridge.fetchArcaPack(packId);
+        const rawResponse = await bridge.fetchArcaPack(packId);
+        const rawList = Array.isArray(rawResponse) ? rawResponse : rawResponse.items;
+        const fetchedTitle = Array.isArray(rawResponse) ? undefined : rawResponse.title;
         let minExpiresAt: number | undefined;
 
         const items = dedupeItems(
@@ -181,7 +206,7 @@ export async function fetchPackMetadata(
             id,
             source: "arca",
             packId,
-            title: existingTitle?.trim() || `아카콘 #${packId}`,
+            title: resolvePackTitle("arca", packId, existingTitle, fetchedTitle),
             thumbnailUrl: items[0]?.posterUrl || items[0]?.mediaUrl,
             items,
             addedAt: addedAt ?? now,
@@ -222,7 +247,7 @@ export async function fetchPackMetadata(
         id,
         source: "dc",
         packId,
-        title: existingTitle?.trim() || infoTitle || `디시콘 #${packId}`,
+        title: resolvePackTitle("dc", packId, existingTitle, infoTitle),
         thumbnailUrl,
         items,
         addedAt: addedAt ?? now,

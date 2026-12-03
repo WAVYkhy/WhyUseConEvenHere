@@ -6,10 +6,15 @@ import {
     type ThemeMode,
 } from "@discordcon/core";
 import { getVersion } from "@tauri-apps/api/app";
-import React, { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import React, { useEffect, useRef, useState } from "react";
 
 import {
+    getArcaLoginStatus,
     isAutostartEnabled,
+    isTauriRuntime,
+    logoutArca,
+    openArcaLogin,
     registerOverlayShortcut,
     setAutostartEnabled,
     setBlurSuppressed,
@@ -62,18 +67,128 @@ export function SettingsModal({
     const [saving, setSaving] = useState(false);
     const [checkingUpdate, setCheckingUpdate] = useState(false);
     const [appVersion, setAppVersion] = useState<string | null>(null);
+    const [arcaLoggedIn, setArcaLoggedIn] = useState(false);
+    const [arcaOpening, setArcaOpening] = useState(false);
+    const modalRef = useRef<HTMLDivElement | null>(null);
+    const shortcutInputRef = useRef<HTMLInputElement | null>(null);
+    const onNotifyRef = useRef(onNotify);
+    onNotifyRef.current = onNotify;
+    const onCloseRef = useRef(onClose);
+    onCloseRef.current = onClose;
+    const recordingRef = useRef(recording);
+    recordingRef.current = recording;
+
+    useEffect(() => {
+        if (recording) {
+            shortcutInputRef.current?.focus();
+        }
+    }, [recording]);
 
     useEffect(() => {
         void setBlurSuppressed(true);
         void getCacheStats().then(setCacheStats);
-        void getVersion()
-            .then(setAppVersion)
-            .catch(() => {});
+        if (isTauriRuntime()) {
+            void getVersion()
+                .then(setAppVersion)
+                .catch(() => {});
+        }
         void isAutostartEnabled()
             .then(setAutoStart)
             .catch(() => {});
+        void getArcaLoginStatus()
+            .then(res => setArcaLoggedIn(res.loggedIn))
+            .catch(() => {});
+
+        let disposed = false;
+        const unlistenFns: Array<() => void> = [];
+        if (isTauriRuntime()) {
+            const register = (p: Promise<() => void>) => {
+                void p.then(fn => {
+                    if (disposed) {
+                        fn();
+                    } else {
+                        unlistenFns.push(fn);
+                    }
+                });
+            };
+            register(
+                listen<boolean>("arca-login-changed", event => {
+                    if (disposed) return;
+                    const loggedIn = Boolean(event.payload);
+                    setArcaLoggedIn(loggedIn);
+                    setArcaOpening(false);
+                    onNotifyRef.current(
+                        loggedIn
+                            ? "아카라이브 로그인 완료! 이제 아카콘 이름을 자동으로 불러옵니다."
+                            : "아카라이브 로그아웃되었습니다.",
+                        loggedIn ? "success" : "info"
+                    );
+                })
+            );
+            register(
+                listen("arca-login-cancelled", () => {
+                    if (disposed) return;
+                    setArcaOpening(false);
+                })
+            );
+            register(
+                listen<string>("arca-login-error", event => {
+                    if (disposed) return;
+                    setArcaOpening(false);
+                    onNotifyRef.current(
+                        event.payload || "아카라이브 로그인 저장 중 오류가 발생했습니다.",
+                        "error"
+                    );
+                })
+            );
+        }
+
+        const modalEl = modalRef.current;
+        const focusablesSelector =
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+        if (shortcutInputRef.current) {
+            shortcutInputRef.current.focus();
+        } else if (modalEl) {
+            const first = modalEl.querySelector<HTMLElement>(focusablesSelector);
+            first?.focus();
+        }
+
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                if (recordingRef.current) {
+                    setRecording(false);
+                } else {
+                    onCloseRef.current();
+                }
+                return;
+            }
+            if (e.key === "Tab" && modalEl) {
+                const focusables = Array.from(
+                    modalEl.querySelectorAll<HTMLElement>(focusablesSelector)
+                );
+                if (focusables.length === 0) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey && document.activeElement === first) {
+                    e.preventDefault();
+                    last.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            }
+        };
+        window.addEventListener("keydown", handleKeyDown, true);
 
         return () => {
+            disposed = true;
+            for (const fn of unlistenFns) {
+                fn();
+            }
+            window.removeEventListener("keydown", handleKeyDown, true);
             void setBlurSuppressed(false);
         };
     }, []);
@@ -107,9 +222,15 @@ export function SettingsModal({
     };
 
     const handleClearCache = async () => {
-        await clearBinaryCache();
-        setCacheStats({ count: 0, bytes: 0 });
-        onNotify("이미지 캐시를 비웠습니다.", "success");
+        try {
+            await clearBinaryCache();
+            const nextStats = await getCacheStats();
+            setCacheStats(nextStats);
+            onNotify("이미지 캐시를 비웠습니다.", "success");
+        } catch (err) {
+            const message = err instanceof Error && err.message ? err.message : "캐시를 비우지 못했습니다.";
+            onNotify(message, "error");
+        }
     };
 
     const handleCheckUpdate = async () => {
@@ -126,21 +247,36 @@ export function SettingsModal({
 
     return (
         <div className="dc-ke-modal-backdrop" onClick={onClose}>
-            <div className="dc-ke-modal" onClick={e => e.stopPropagation()}>
+            <div
+                ref={modalRef}
+                className="dc-ke-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="dc-settings-title"
+                onClick={e => e.stopPropagation()}
+            >
                 <div className="dc-ke-modal-header">
-                    <h3>설정</h3>
-                    <button type="button" className="dc-ke-icon-btn" onClick={onClose}>
+                    <h3 id="dc-settings-title">설정</h3>
+                    <button
+                        type="button"
+                        className="dc-ke-icon-btn"
+                        aria-label="설정 닫기"
+                        onClick={onClose}
+                    >
                         ✕
                     </button>
                 </div>
 
-                <div className="dc-ke-modal-body">
+                <div className="dc-ke-modal-body" tabIndex={0}>
                     <div className="dc-ke-field">
-                        <label>오버레이 단축키</label>
+                        <label htmlFor="dc-shortcut">오버레이 단축키</label>
                         <div className="dc-ke-shortcut-row">
                             <input
+                                ref={shortcutInputRef}
+                                id="dc-shortcut"
                                 className="dc-ke-input"
                                 type="text"
+                                placeholder="예: Alt+E, Ctrl+Shift+K"
                                 readOnly={recording}
                                 value={recording ? "키 조합을 누르세요..." : shortcut}
                                 onChange={e => setShortcut(e.target.value)}
@@ -166,8 +302,9 @@ export function SettingsModal({
                     </div>
 
                     <div className="dc-ke-field">
-                        <label>기본 전송 크기</label>
+                        <label htmlFor="dc-resize">기본 전송 크기</label>
                         <select
+                            id="dc-resize"
                             className="dc-ke-select"
                             value={String(resizeOption)}
                             onChange={e => setResizeOption(Number(e.target.value) as ResizeOption)}
@@ -203,9 +340,59 @@ export function SettingsModal({
                     </div>
 
                     <div className="dc-ke-field">
-                        <label>로컬 캐시 (IndexedDB)</label>
-                        <div className="dc-ke-cache-row">
-                            <span>
+                        <span id="dc-arca-label">아카라이브 연동 (선택)</span>
+                        <div className="dc-ke-cache-row" role="group" aria-labelledby="dc-arca-label">
+                            <span className="dc-ke-row-desc">
+                                {arcaLoggedIn
+                                    ? "로그인됨 · 아카콘 이름 자동 불러오기 활성"
+                                    : "미연동 · 로그인 시 아카콘 이름을 자동으로 불러옵니다."}
+                            </span>
+                            <div className="dc-ke-btn-group">
+                                <button
+                                    type="button"
+                                    className="dc-ke-btn secondary"
+                                    disabled={arcaOpening}
+                                    onClick={() => {
+                                        setArcaOpening(true);
+                                        void openArcaLogin().catch(err => {
+                                            setArcaOpening(false);
+                                            onNotify(
+                                                err instanceof Error
+                                                    ? err.message
+                                                    : String(err),
+                                                "error"
+                                            );
+                                        });
+                                    }}
+                                >
+                                    {arcaLoggedIn ? "다시 로그인" : "아카라이브 로그인"}
+                                </button>
+                                {arcaLoggedIn && (
+                                    <button
+                                        type="button"
+                                        className="dc-ke-btn danger"
+                                        onClick={() => {
+                                            void logoutArca().catch(err => {
+                                                onNotify(
+                                                    err instanceof Error
+                                                        ? err.message
+                                                        : String(err),
+                                                    "error"
+                                                );
+                                            });
+                                        }}
+                                    >
+                                        로그아웃
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="dc-ke-field">
+                        <span id="dc-cache-label">로컬 캐시 (IndexedDB)</span>
+                        <div className="dc-ke-cache-row" role="group" aria-labelledby="dc-cache-label">
+                            <span className="dc-ke-row-desc">
                                 {cacheStats.count}개 항목 · {formatBytes(cacheStats.bytes)}
                             </span>
                             <button
@@ -219,9 +406,9 @@ export function SettingsModal({
                     </div>
 
                     <div className="dc-ke-field">
-                        <label>앱 업데이트</label>
-                        <div className="dc-ke-cache-row">
-                            <span>
+                        <span id="dc-update-label">앱 업데이트</span>
+                        <div className="dc-ke-cache-row" role="group" aria-labelledby="dc-update-label">
+                            <span className="dc-ke-row-desc">
                                 {appVersion ? `현재 버전 v${appVersion} · ` : ""}
                                 시작 시 자동으로 최신 버전을 확인합니다.
                             </span>

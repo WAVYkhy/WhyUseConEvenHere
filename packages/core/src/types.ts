@@ -63,6 +63,11 @@ export interface ArcaEmoticonRaw {
     orig?: string;
 }
 
+export interface ArcaPackResponse {
+    title?: string | null;
+    items: ArcaEmoticonRaw[];
+}
+
 export interface DcPackageDetailRaw {
     info?: {
         package_idx?: string | number;
