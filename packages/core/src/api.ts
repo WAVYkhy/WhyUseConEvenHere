@@ -3,11 +3,35 @@ import { deleteCachedBlob, getCachedBlob, putCachedBlob } from "./cache.js";
 import type { EmoticonItem, EmoticonPack, EmoticonSource } from "./types.js";
 
 const EXPIRY_BUFFER_MS = 10 * 60 * 1000;
+const FALLBACK_EXPIRY_MS = 24 * 60 * 60 * 1000;
+const AUTO_REFRESH_FAILURE_COOLDOWN_MS = 60 * 1000;
+const BUSY_COOLDOWN_MS = 15 * 1000;
 const MAX_CONCURRENT_MEDIA_FETCHES = 6;
 const RETRY_DELAY_MS = 350;
 
 const inflightRefreshes = new Map<string, Promise<EmoticonPack>>();
 const inflightBlobs = new Map<string, Promise<Blob>>();
+const refreshFailureAt = new Map<string, number>();
+const refreshBusyAt = new Map<string, number>();
+
+function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+}
+
+/** Matches the rate-limit message produced by the Rust side (`ARCA_RATE_LIMIT_MESSAGE`). */
+export function isArcaRateLimitedError(err: unknown): boolean {
+    return errorMessage(err).includes("일시적으로 제한");
+}
+
+/** Matches the queue-busy message produced by the Rust side (`ARCA_BUSY_MESSAGE`). */
+export function isArcaBusyError(err: unknown): boolean {
+    return errorMessage(err).includes("대기 중");
+}
+
+/** Matches the login-required/hint messages produced by the Rust side. */
+export function isArcaLoginRequiredError(err: unknown): boolean {
+    return errorMessage(err).includes("로그인이 필요");
+}
 
 let activeMediaFetches = 0;
 const mediaFetchQueue: Array<() => void> = [];
@@ -83,7 +107,7 @@ export function parsePackInput(input: string): { source: EmoticonSource; packId:
         const host = url.hostname.toLowerCase();
 
         if (host === "arca.live" || host.endsWith(".arca.live")) {
-            const m = url.pathname.match(/\/e\/(\d+)/);
+            const m = url.pathname.match(/\/e\/(\d+)(?:\/|$)/);
             if (m) return { source: "arca", packId: m[1] };
         }
 
@@ -92,11 +116,23 @@ export function parsePackInput(input: string): { source: EmoticonSource; packId:
             if (idxParam && /^\d+$/.test(idxParam)) {
                 return { source: "dc", packId: idxParam };
             }
+
+            // Explicit pack detail shapes first: /hot/1/175404, /package_detail/175404.
+            const hotPath = url.pathname.match(/\/hot\/\d+\/(\d+)(?:\/|$)/);
+            if (hotPath) return { source: "dc", packId: hotPath[1] };
+            const detailPath = url.pathname.match(
+                /\/(?:package_detail|package|detail)\/(\d+)(?:\/|$)/
+            );
+            if (detailPath) return { source: "dc", packId: detailPath[1] };
+
             const hashMatch = url.hash.match(/#(\d+)/);
             if (hashMatch) return { source: "dc", packId: hashMatch[1] };
 
-            const pathMatch = url.pathname.match(/\/(\d+)(?:\/|$)/);
-            if (pathMatch) return { source: "dc", packId: pathMatch[1] };
+            // Fallback: last numeric path segment (e.g. /hot/1 → 1, /dccon/175404 → 175404).
+            const numericSegments = url.pathname.split("/").filter(seg => /^\d+$/.test(seg));
+            if (numericSegments.length > 0) {
+                return { source: "dc", packId: numericSegments[numericSegments.length - 1] };
+            }
         }
     } catch {
         return null;
@@ -169,8 +205,8 @@ export async function fetchPackMetadata(
 
     if (source === "arca") {
         const rawResponse = await bridge.fetchArcaPack(packId);
-        const rawList = Array.isArray(rawResponse) ? rawResponse : rawResponse.items;
-        const fetchedTitle = Array.isArray(rawResponse) ? undefined : rawResponse.title;
+        const rawList = rawResponse.items;
+        const fetchedTitle = rawResponse.title;
         let minExpiresAt: number | undefined;
 
         const items = dedupeItems(
@@ -211,7 +247,12 @@ export async function fetchPackMetadata(
             items,
             addedAt: addedAt ?? now,
             lastRefreshedAt: now,
-            expiresAt: minExpiresAt,
+            // Scraped pages may carry unsigned URLs; keep a refresh deadline either way.
+            // A deadline that is already inside the expiry buffer would loop refreshed packs.
+            expiresAt:
+                minExpiresAt !== undefined && minExpiresAt > now + EXPIRY_BUFFER_MS
+                    ? minExpiresAt
+                    : now + FALLBACK_EXPIRY_MS,
         };
     }
 
@@ -257,6 +298,7 @@ export async function fetchPackMetadata(
 
 export function isPackExpired(pack: EmoticonPack): boolean {
     if (pack.source !== "arca") return false;
+    if (pack.items.length === 0) return true;
     if (!pack.expiresAt) return false;
     return Date.now() + EXPIRY_BUFFER_MS >= pack.expiresAt;
 }
@@ -271,8 +313,26 @@ export async function refreshPack(
 
     const promise = fetchPackMetadata(bridge, pack.source, pack.packId, pack.title, pack.addedAt)
         .then(updated => {
+            // Never replace a populated pack with an empty result (e.g. a transient Arca
+            // scrape failure or API returning []). Intentionally source-agnostic.
+            if (updated.items.length === 0 && pack.items.length > 0) {
+                refreshFailureAt.set(pack.id, Date.now());
+                throw new Error("콘 목록을 새로 불러오지 못했습니다. 잠시 후 다시 시도해주세요.");
+            }
+            refreshFailureAt.delete(pack.id);
+            refreshBusyAt.delete(pack.id);
             onPackUpdated?.(updated);
             return updated;
+        })
+        .catch((err: unknown) => {
+            if (isArcaBusyError(err)) {
+                // Queue-busy rejections get a short cooldown so tile fetches don't
+                // immediately re-enter the lock queue, but no 60s failure penalty.
+                refreshBusyAt.set(pack.id, Date.now());
+            } else {
+                refreshFailureAt.set(pack.id, Date.now());
+            }
+            throw err;
         })
         .finally(() => {
             inflightRefreshes.delete(pack.id);
@@ -316,10 +376,31 @@ export async function fetchMediaBlob(
     let activePack = pack;
     let activeItem = item;
 
-    if (activePack.source === "arca" && isPackExpired(activePack)) {
-        activePack = await refreshPack(bridge, activePack, onPackUpdated);
-        activeItem = activePack.items.find(i => i.id === item.id) ?? activeItem;
-    }
+    let refreshTried = false;
+    const tryRefresh = async (force: boolean): Promise<boolean> => {
+        if (refreshTried) return false;
+        if (activePack.source !== "arca") return false;
+        if (!force && !isPackExpired(activePack)) return false;
+        const failedAt = refreshFailureAt.get(activePack.id);
+        if (failedAt !== undefined && Date.now() - failedAt < AUTO_REFRESH_FAILURE_COOLDOWN_MS) {
+            return false;
+        }
+        const busyAt = refreshBusyAt.get(activePack.id);
+        if (busyAt !== undefined && Date.now() - busyAt < BUSY_COOLDOWN_MS) {
+            return false;
+        }
+        refreshTried = true;
+        try {
+            activePack = await refreshPack(bridge, activePack, onPackUpdated);
+            activeItem = activePack.items.find(i => i.id === item.id) ?? activeItem;
+            return true;
+        } catch {
+            // Refresh failed; keep using the existing (possibly still valid) URL.
+            return false;
+        }
+    };
+
+    await tryRefresh(false);
 
     const pickUrl = (it: EmoticonItem): string => {
         if (kind === "poster") return it.posterUrl || it.mediaUrl;
@@ -331,10 +412,16 @@ export async function fetchMediaBlob(
     let res = await fetchMediaWithRetry(bridge, targetUrl, activeItem.source);
 
     if ((res.status === 403 || res.status === 410) && activePack.source === "arca") {
-        activePack = await refreshPack(bridge, activePack, onPackUpdated);
-        activeItem = activePack.items.find(i => i.id === item.id) ?? activeItem;
-        targetUrl = pickUrl(activeItem);
-        res = await fetchMediaWithRetry(bridge, targetUrl, activeItem.source);
+        // Force one refresh even when expiresAt has not elapsed (CDN signature revoked, etc.).
+        const refreshed = await tryRefresh(true);
+        if (refreshed) {
+            targetUrl = pickUrl(activeItem);
+            res = await fetchMediaWithRetry(bridge, targetUrl, activeItem.source);
+            if (res.status === 403 || res.status === 410) {
+                // Refreshing did not fix the CDN rejection; cool down further refreshes.
+                refreshFailureAt.set(activePack.id, Date.now());
+            }
+        }
     }
 
     if (res.status < 200 || res.status >= 300 || res.data.byteLength === 0) {

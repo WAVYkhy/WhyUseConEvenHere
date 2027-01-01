@@ -1,5 +1,4 @@
 import type {
-    ArcaEmoticonRaw,
     ArcaPackResponse,
     DcPackageDetailRaw,
     EmoticonSource,
@@ -22,8 +21,8 @@ export interface ClipboardCopyMeta {
 }
 
 export const tauriBridge: NativeBridge = {
-    async fetchArcaPack(packId: string): Promise<ArcaPackResponse | ArcaEmoticonRaw[]> {
-        return invoke<ArcaPackResponse | ArcaEmoticonRaw[]>("fetch_arca_pack", { packId });
+    async fetchArcaPack(packId: string): Promise<ArcaPackResponse> {
+        return invoke<ArcaPackResponse>("fetch_arca_pack", { packId });
     },
 
     async fetchDcPack(packId: string): Promise<DcPackageDetailRaw> {

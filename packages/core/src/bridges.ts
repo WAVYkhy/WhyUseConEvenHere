@@ -1,6 +1,5 @@
 import type {
     AppSettings,
-    ArcaEmoticonRaw,
     ArcaPackResponse,
     DcPackageDetailRaw,
     EmoticonMetadata,
@@ -10,7 +9,7 @@ import type {
 } from "./types.js";
 
 export interface NativeBridge {
-    fetchArcaPack(packId: string): Promise<ArcaPackResponse | ArcaEmoticonRaw[]>;
+    fetchArcaPack(packId: string): Promise<ArcaPackResponse>;
     fetchDcPack(packId: string): Promise<DcPackageDetailRaw>;
     fetchMedia(url: string, source: EmoticonSource): Promise<NativeMediaResponse>;
 }

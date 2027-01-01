@@ -12,19 +12,24 @@ const ARCA_BASE_URL: &str = "https://arca.live/";
 const SESSION_FILE_NAME: &str = "arca_session.json";
 const ARCA_WEBVIEW_DIR_NAME: &str = "arca-webview";
 const ARCA_AUTH_OK_TITLE: &str = "__DC_ARCA_AUTH_OK__";
-const ARCA_TITLE_PREFIX: &str = "__DC_TITLE__";
+const ARCA_PACK_PREFIX: &str = "__DC_PACK__";
 
-pub(crate) enum TitleFetchOutcome {
-    Found(String),
-    NotFound,
+pub(crate) enum PackPageOutcome {
+    Found {
+        title: Option<String>,
+        items: Vec<serde_json::Value>,
+    },
     AuthExpired,
+    Failed,
 }
 
-pub(crate) struct ActiveTitleFetch {
+pub(crate) struct ActivePackFetch {
     pub seq: u64,
     pub epoch: u64,
     pub pack_id: String,
-    pub tx: tokio::sync::oneshot::Sender<TitleFetchOutcome>,
+    pub callback_port: u16,
+    pub nonce: String,
+    pub tx: tokio::sync::oneshot::Sender<PackPageOutcome>,
 }
 
 #[derive(Default)]
@@ -34,7 +39,7 @@ pub struct ArcaSessionState {
     pub fetch_seq: AtomicU64,
     pub login_completed: AtomicBool,
     pub logging_out: AtomicBool,
-    pub title_fetch: Mutex<Option<ActiveTitleFetch>>,
+    pub pack_fetch: Mutex<Option<ActivePackFetch>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,7 +171,7 @@ fn is_arca_authenticated_page(url: &Url) -> bool {
     let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
         return false;
     };
-    if host != "arca.live" && !host.ends_with(".arca.live") {
+    if !super::network::is_arca_host(&host) {
         return false;
     }
     let path = url.path();
@@ -212,11 +217,13 @@ fn extract_cookies_from_window(window: &tauri::WebviewWindow) -> Option<String> 
     }
 }
 
-pub(crate) fn begin_title_fetch(
+pub(crate) fn begin_pack_page_fetch(
     app: &AppHandle,
     epoch: u64,
     pack_id: String,
-    tx: tokio::sync::oneshot::Sender<TitleFetchOutcome>,
+    callback_port: u16,
+    nonce: String,
+    tx: tokio::sync::oneshot::Sender<PackPageOutcome>,
 ) -> Option<u64> {
     if get_arca_cookie_header(app).is_none() {
         return None;
@@ -231,29 +238,35 @@ pub(crate) fn begin_title_fetch(
         return None;
     }
     let seq = state.fetch_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let Ok(mut guard) = state.title_fetch.lock() else {
+    let Ok(mut guard) = state.pack_fetch.lock() else {
         return None;
     };
-    *guard = Some(ActiveTitleFetch {
+    *guard = Some(ActivePackFetch {
         seq,
         epoch,
         pack_id,
+        callback_port,
+        nonce,
         tx,
     });
     Some(seq)
 }
 
-pub(crate) fn clear_title_fetch_sender(app: &AppHandle) {
+pub(crate) fn clear_pack_page_fetch_sender(app: &AppHandle) {
     let state = app.state::<ArcaSessionState>();
-    if let Ok(mut guard) = state.title_fetch.lock() {
+    if let Ok(mut guard) = state.pack_fetch.lock() {
         *guard = None;
     };
 }
 
-fn take_title_fetch_if_epoch(app: &AppHandle, check_seq: Option<u64>) -> Option<ActiveTitleFetch> {
+fn take_pack_fetch_if_epoch(
+    app: &AppHandle,
+    check_seq: Option<u64>,
+    check_nonce: Option<&str>,
+) -> Option<ActivePackFetch> {
     let state = app.state::<ArcaSessionState>();
     let cur_epoch = state.auth_epoch.load(Ordering::SeqCst);
-    let mut guard = state.title_fetch.lock().ok()?;
+    let mut guard = state.pack_fetch.lock().ok()?;
     let active = guard.as_ref()?;
     if active.epoch != cur_epoch {
         guard.take();
@@ -261,6 +274,11 @@ fn take_title_fetch_if_epoch(app: &AppHandle, check_seq: Option<u64>) -> Option<
     }
     if let Some(seq) = check_seq {
         if active.seq != seq {
+            return None;
+        }
+    }
+    if let Some(nonce) = check_nonce {
+        if active.nonce != nonce {
             return None;
         }
     }
@@ -276,7 +294,8 @@ pub fn get_arca_login_status(app: AppHandle) -> ArcaLoginStatus {
 
 #[tauri::command]
 pub async fn logout_arca(app: AppHandle) -> Result<(), String> {
-    clear_title_fetch_sender(&app);
+    clear_pack_page_fetch_sender(&app);
+    super::network::reset_arca_api_skip();
     {
         let state = app.state::<ArcaSessionState>();
         state.logging_out.store(true, Ordering::SeqCst);
@@ -340,10 +359,17 @@ fn build_arca_webview(
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
-            if payload.url().path().starts_with("/u/login") {
-                if let Some(active) = take_title_fetch_if_epoch(&app_for_load, None) {
+            if payload.url().scheme() == "https"
+                && payload
+                    .url()
+                    .host_str()
+                    .map(super::network::is_arca_host)
+                    .unwrap_or(false)
+                && payload.url().path().starts_with("/u/login")
+            {
+                if let Some(active) = take_pack_fetch_if_epoch(&app_for_load, None, None) {
                     let epoch = active.epoch;
-                    let _ = active.tx.send(TitleFetchOutcome::AuthExpired);
+                    let _ = active.tx.send(PackPageOutcome::AuthExpired);
                     clear_arca_session_if_invalid(&app_for_load, epoch);
                 }
                 return;
@@ -362,20 +388,94 @@ fn build_arca_webview(
                 return;
             }
 
-            // Active title fetch: read og:title / document.title and tag with unique seq so
-            // on_document_title_changed always fires even on retries or identical titles.
-            let active_meta = state
-                .title_fetch
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|a| (a.seq, a.pack_id.clone())));
-            if let Some((seq, pack_id)) = active_meta {
+            // Active pack fetch: scrape og:title + emoticon list from the loaded pack page.
+            // Small payloads also travel via document.title; large ones use the localhost POST.
+            let active_meta = state.pack_fetch.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .map(|a| (a.seq, a.pack_id.clone(), a.callback_port, a.nonce.clone()))
+            });
+            if let Some((seq, pack_id, callback_port, nonce)) = active_meta {
                 let expected_path = format!("/e/{}", pack_id);
-                if payload.url().path() == expected_path {
-                    let _ = window.eval(&format!(
-                        "(() => {{ const og = document.querySelector('meta[property=\"og:title\"]')?.getAttribute('content'); const t = (og || document.title || '').trim(); if (t) document.title = '{}{}__' + t; }})();",
-                        ARCA_TITLE_PREFIX, seq
-                    ));
+                let host_ok = payload
+                    .url()
+                    .host_str()
+                    .map(super::network::is_arca_host)
+                    .unwrap_or(false);
+                if host_ok && payload.url().path().trim_end_matches('/') == expected_path {
+                    // Keep selectors/attribute order in sync with `parse_arca_pack_html` in network.rs.
+                    let callback_path = super::network::ARCA_PACK_CALLBACK_PATH;
+                    let script = format!(
+                        r#"(() => {{
+  const TITLE_SAFE_PAYLOAD_MAX = 3000;
+  const MAX_ITEMS = {max_items};
+  const extract = () => {{
+    const wrapper = document.querySelector('.emoticons-wrapper');
+    const nodes = wrapper ? Array.from(wrapper.querySelectorAll('.emoticon[data-id]')) : [];
+    const items = [];
+    // Wire tuple: [id, 'v'(video) | 'i'(image), mediaUrl, posterUrl]
+    for (const el of nodes) {{
+      if (items.length >= MAX_ITEMS) break;
+      const id = (el.getAttribute('data-id') || '').trim();
+      if (!id) continue;
+      const isVideo = el.tagName.toLowerCase() === 'video';
+      const media = el.getAttribute('data-src') || el.getAttribute('src');
+      if (!media) continue;
+      const poster = el.getAttribute('poster') || (isVideo ? '' : media);
+      items.push([id, isVideo ? 'v' : 'i', media, poster]);
+    }}
+    const og = document.querySelector('meta[property="og:title"]')?.getAttribute('content');
+    const t = (og || document.title || '').trim();
+    // Anonymous /e/{{id}} can render the login page at the same path (HTTP 200).
+    const login = !!document.body?.classList?.contains('page-login') || !!document.querySelector('#loginForm');
+    return {{ t: t, i: items, l: login ? 1 : 0 }};
+  }};
+  const send = async (payload) => {{
+    const url = 'http://127.0.0.1:{port}{path}/{nonce}';
+    for (let attempt = 0; attempt < 3; attempt++) {{
+      try {{
+        const res = await fetch(url, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'text/plain;charset=UTF-8' }},
+          body: payload
+        }});
+        if (res.ok) return true;
+      }} catch (e) {{}}
+      await new Promise(r => setTimeout(r, 150));
+    }}
+    return false;
+  }};
+  let tries = 0;
+  const run = () => {{
+    let data;
+    try {{ data = extract(); }} catch (e) {{ data = {{ t: '', i: [] }}; }}
+    if (data.i.length === 0 && tries < 10) {{
+      tries++;
+      setTimeout(run, 300);
+      return;
+    }}
+    const payload = JSON.stringify(data);
+    if (payload.length <= TITLE_SAFE_PAYLOAD_MAX) {{
+      // document.title is truncated at 4096 chars by WebView2, so only small payloads
+      // use it as an eager fallback while the primary localhost POST runs.
+      // The nonce binds the title channel to this fetch (seq alone is guessable).
+      document.title = '{prefix}{seq}__{nonce}__' + payload;
+      send(payload);
+    }} else {{
+      send(payload).then(ok => {{
+        if (!ok) document.title = '{prefix}{seq}__{nonce}__' + JSON.stringify({{ t: '', i: [] }});
+      }});
+    }}
+  }};
+  run();
+}})();"#,
+                        port = callback_port,
+                        path = callback_path,
+                        nonce = nonce,
+                        seq = seq,
+                        prefix = ARCA_PACK_PREFIX,
+                        max_items = super::network::MAX_SCRAPE_ITEMS
+                    );
+                    let _ = window.eval(&script);
                 }
             }
         })
@@ -407,6 +507,7 @@ fn build_arca_webview(
                     };
                     match save_arca_cookie_header(&app_handle, Some(cookie_header), Some(current_epoch), false) {
                         Ok(true) => {
+                            super::network::reset_arca_api_skip();
                             let _ = app_handle.emit("arca-login-changed", true);
                             let _ = win.set_always_on_top(false);
                             let _ = win.set_skip_taskbar(true);
@@ -438,14 +539,34 @@ fn build_arca_webview(
                 return;
             }
 
-            if let Some(rest) = raw_title.strip_prefix(ARCA_TITLE_PREFIX) {
-                if let Some((seq_str, real_title)) = rest.split_once("__") {
-                    if let Ok(seq) = seq_str.parse::<u64>() {
-                        if let Some(active) = take_title_fetch_if_epoch(&app_for_title, Some(seq)) {
-                            if let Some(cleaned) = super::network::clean_arca_title(real_title) {
-                                let _ = active.tx.send(TitleFetchOutcome::Found(cleaned));
-                            } else {
-                                let _ = active.tx.send(TitleFetchOutcome::NotFound);
+            if let Some(rest) = raw_title.strip_prefix(ARCA_PACK_PREFIX) {
+                if let Some((seq_str, after_seq)) = rest.split_once("__") {
+                    if let Some((nonce, payload)) = after_seq.split_once("__") {
+                        if let Ok(seq) = seq_str.parse::<u64>() {
+                            if let Some(active) =
+                                take_pack_fetch_if_epoch(&app_for_title, Some(seq), Some(nonce))
+                            {
+                                match serde_json::from_str::<serde_json::Value>(payload) {
+                                    Ok(value) => {
+                                        let outcome =
+                                            match super::network::parse_pack_payload(&value) {
+                                                super::network::PackPayloadOutcome::Data {
+                                                    title,
+                                                    items,
+                                                } => PackPageOutcome::Found { title, items },
+                                                super::network::PackPayloadOutcome::AuthExpired => {
+                                                    PackPageOutcome::AuthExpired
+                                                }
+                                                super::network::PackPayloadOutcome::Failed => {
+                                                    PackPageOutcome::Failed
+                                                }
+                                            };
+                                        let _ = active.tx.send(outcome);
+                                    }
+                                    Err(_) => {
+                                        let _ = active.tx.send(PackPageOutcome::Failed);
+                                    }
+                                }
                             }
                         }
                     }
@@ -470,7 +591,7 @@ fn build_arca_webview(
             }
         }
         tauri::WindowEvent::Destroyed => {
-            clear_title_fetch_sender(&app_for_event);
+            clear_pack_page_fetch_sender(&app_for_event);
             let st = app_for_event.state::<ArcaSessionState>();
             let completed = st.login_completed.swap(false, Ordering::SeqCst);
             let is_logout = st.logging_out.swap(false, Ordering::SeqCst);
@@ -531,7 +652,8 @@ pub async fn open_arca_login(app: AppHandle) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("Invalid login URL: {}", e))?;
 
-    clear_title_fetch_sender(&app);
+    clear_pack_page_fetch_sender(&app);
+    super::network::reset_arca_api_skip();
     {
         let state = app.state::<ArcaSessionState>();
         let _guard = state

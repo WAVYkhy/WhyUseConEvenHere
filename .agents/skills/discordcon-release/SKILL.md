@@ -6,7 +6,7 @@ description: Build, verify, version-bump, and release DiscordConApp (여기서�
 # DiscordConApp Release & Build Workflow
 
 ## Build & Test Commands
-- **TypeScript + Vite build**: Run `pnpm -r build` (instead of `pnpm build`, which can trigger `ERR_PNPM_IGNORED_BUILDS` for `esbuild` in pnpm v10).
+- **TypeScript + Vite build**: Run `pnpm --filter @discordcon/core build; pnpm --filter @discordcon/desktop build` (instead of `pnpm build` or `pnpm -r build`, both of which can trigger `ERR_PNPM_IGNORED_BUILDS` for `esbuild` in pnpm v10).
 - **Local release binary (without installer)**: Run `pnpm --filter @discordcon/desktop tauri build --no-bundle`. Do **not** run `cargo build --release` directly — without `tauri/custom-protocol`, the resulting binary still points at `devUrl` (`http://localhost:1420`) and fails with `ERR_CONNECTION_REFUSED` when the dev server is off.
 - **Rust tests** (also updates `Cargo.lock` after version bump):
   ```powershell
@@ -20,7 +20,7 @@ description: Build, verify, version-bump, and release DiscordConApp (여기서�
    - `apps/desktop/package.json`
    - `apps/desktop/src-tauri/Cargo.toml`
    - `apps/desktop/src-tauri/tauri.conf.json`
-2. Run `pnpm -r build` and `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` to verify both packages and sync `apps/desktop/src-tauri/Cargo.lock`.
+2. Run `pnpm --filter @discordcon/core build`, `pnpm --filter @discordcon/desktop build`, and `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` to verify both packages and sync `apps/desktop/src-tauri/Cargo.lock`.
 3. Stage the intended tracked files (watch out for untracked local files like `CON.ai` before staging), commit, create tag `v<version>`, and push both `main` and the tag:
    ```powershell
    git tag v<version>

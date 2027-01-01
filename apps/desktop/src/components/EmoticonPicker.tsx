@@ -9,6 +9,9 @@ import {
     getOrFetchPreviewBlob,
     getOrFetchThumbnailBlob,
     invalidateCachedThumbnail,
+    isArcaBusyError,
+    isArcaLoginRequiredError,
+    isArcaRateLimitedError,
     parsePackInput,
     prepareEmoticonForUpload,
     refreshPack,
@@ -362,6 +365,60 @@ export function EmoticonPicker() {
                     setActiveTab(meta.packs[0].id);
                 }
                 setLoaded(true);
+
+                // Heal arca packs that were persisted with 0 items by the old empty-API bug.
+                const brokenArcaPacks = meta.packs.filter(
+                    pack => pack.source === "arca" && pack.items.length === 0
+                );
+                if (brokenArcaPacks.length > 0) {
+                    void (async () => {
+                        const HEAL_BACKOFF_KEY = "discordcon.arcaHealFailedAt";
+                        const HEAL_BACKOFF_MS = 24 * 60 * 60 * 1000;
+                        let healFailedAt: Record<string, number> = {};
+                        try {
+                            healFailedAt = JSON.parse(localStorage.getItem(HEAL_BACKOFF_KEY) || "{}");
+                        } catch {
+                            healFailedAt = {};
+                        }
+                        const saveHealBackoff = () => {
+                            try {
+                                localStorage.setItem(HEAL_BACKOFF_KEY, JSON.stringify(healFailedAt));
+                            } catch {
+                                // Backoff is best-effort only.
+                            }
+                        };
+                        const now = Date.now();
+                        for (const pack of brokenArcaPacks) {
+                            if (now - (healFailedAt[pack.id] ?? 0) < HEAL_BACKOFF_MS) continue;
+                            try {
+                                const updated = await refreshPack(tauriBridge, pack);
+                                if (updated.items.length === 0) {
+                                    healFailedAt[pack.id] = Date.now();
+                                    saveHealBackoff();
+                                    continue;
+                                }
+                                delete healFailedAt[pack.id];
+                                saveHealBackoff();
+                                await deleteCachedBlobsByPrefix(`${updated.id}:`);
+                                setPacks(prev => {
+                                    const next = prev.map(p => (p.id === updated.id ? updated : p));
+                                    void tauriStorage.savePacks(next);
+                                    return next;
+                                });
+                            } catch (err) {
+                                // Busy is transient; login-required means stop until the user
+                                // logs in. Neither should burn a 24h backoff entry.
+                                if (isArcaBusyError(err)) continue;
+                                if (isArcaRateLimitedError(err) || isArcaLoginRequiredError(err)) {
+                                    break;
+                                }
+                                healFailedAt[pack.id] = Date.now();
+                                saveHealBackoff();
+                            }
+                        }
+                    })();
+                }
+
                 void checkAndAutoInstallUpdate({
                     silent: true,
                     onStatus: (msg, variant) => notify(msg, variant ?? "info"),
@@ -566,18 +623,20 @@ export function EmoticonPicker() {
         if (refreshing || packs.length === 0) return;
         setRefreshing(true);
         try {
-            const results = await Promise.allSettled(
-                packs.map(pack => refreshPack(tauriBridge, pack))
-            );
+            // Refresh sequentially: Arca page loads are serialized server-side anyway,
+            // and parallel bursts overflow the queue and trip rate limits.
             const updatedById = new Map<string, EmoticonPack>();
             let failCount = 0;
 
-            for (const result of results) {
-                if (result.status === "fulfilled") {
-                    updatedById.set(result.value.id, result.value);
-                    await deleteCachedBlobsByPrefix(`${result.value.id}:`);
-                } else {
-                    failCount += 1;
+            for (const [index, pack] of packs.entries()) {
+                try {
+                    const updated = await refreshPack(tauriBridge, pack);
+                    updatedById.set(updated.id, updated);
+                    await deleteCachedBlobsByPrefix(`${updated.id}:`);
+                } catch (err) {
+                    failCount += packs.length - index;
+                    // Stop the whole pass when Arca is rate-limiting or login expired.
+                    if (isArcaRateLimitedError(err) || isArcaLoginRequiredError(err)) break;
                 }
             }
 
