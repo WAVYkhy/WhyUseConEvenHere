@@ -10,6 +10,12 @@ import { listen } from "@tauri-apps/api/event";
 import React, { useEffect, useRef, useState } from "react";
 
 import {
+    type BackupFile,
+    type BackupImportMode,
+    type BackupImportPreview,
+    withShortcutRollbackNote,
+} from "../backup/backupFormat";
+import {
     getArcaLoginStatus,
     isAutostartEnabled,
     isTauriRuntime,
@@ -24,8 +30,32 @@ import { checkAndAutoInstallUpdate } from "../adapters/updater";
 interface SettingsModalProps {
     settings: AppSettings;
     onSaveSettings: (next: AppSettings) => Promise<void>;
+    onExportBackup: () => Promise<void>;
+    onPickBackupFile: () => Promise<BackupImportPreview | null>;
+    onApplyBackupImport: (backup: BackupFile, mode: BackupImportMode) => Promise<void>;
     onClose: () => void;
     onNotify: (msg: string, variant?: "success" | "error" | "info") => void;
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+    if (err instanceof Error && err.message) return err.message;
+    if (typeof err === "string" && err.trim().length > 0) return err;
+    return fallback;
+}
+
+async function tryRestoreShortcut(shortcut: string): Promise<boolean> {
+    try {
+        await registerOverlayShortcut(shortcut);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function formatExportedAt(value: string): string {
+    if (!value) return "알 수 없음";
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 }
 
 function formatBytes(bytes: number): string {
@@ -55,6 +85,9 @@ function keyEventToShortcut(e: React.KeyboardEvent): string | null {
 export function SettingsModal({
     settings,
     onSaveSettings,
+    onExportBackup,
+    onPickBackupFile,
+    onApplyBackupImport,
     onClose,
     onNotify,
 }: SettingsModalProps) {
@@ -69,6 +102,10 @@ export function SettingsModal({
     const [appVersion, setAppVersion] = useState<string | null>(null);
     const [arcaLoggedIn, setArcaLoggedIn] = useState(false);
     const [arcaOpening, setArcaOpening] = useState(false);
+    const [exporting, setExporting] = useState(false);
+    const [picking, setPicking] = useState(false);
+    const [applying, setApplying] = useState(false);
+    const [importPreview, setImportPreview] = useState<BackupImportPreview | null>(null);
     const modalRef = useRef<HTMLDivElement | null>(null);
     const shortcutInputRef = useRef<HTMLInputElement | null>(null);
     const onNotifyRef = useRef(onNotify);
@@ -77,6 +114,11 @@ export function SettingsModal({
     onCloseRef.current = onClose;
     const recordingRef = useRef(recording);
     recordingRef.current = recording;
+    const busy = exporting || picking || applying;
+    const busyRef = useRef(busy);
+    busyRef.current = busy;
+    const importPreviewRef = useRef<BackupImportPreview | null>(importPreview);
+    importPreviewRef.current = importPreview;
 
     useEffect(() => {
         if (recording) {
@@ -158,11 +200,18 @@ export function SettingsModal({
                 e.preventDefault();
                 e.stopPropagation();
                 e.stopImmediatePropagation();
+                if (busyRef.current) {
+                    return;
+                }
                 if (recordingRef.current) {
                     setRecording(false);
-                } else {
-                    onCloseRef.current();
+                    return;
                 }
+                if (importPreviewRef.current) {
+                    setImportPreview(null);
+                    return;
+                }
+                onCloseRef.current();
                 return;
             }
             if (e.key === "Tab" && modalEl) {
@@ -195,29 +244,108 @@ export function SettingsModal({
 
     const handleSave = async () => {
         setSaving(true);
+        const shortcutChanged = shortcut !== settings.shortcut;
+        const autoStartChanged = autoStart !== settings.autoStart;
+        let autoStartFailed = false;
         try {
-            if (shortcut !== settings.shortcut) {
+            if (shortcutChanged) {
                 await registerOverlayShortcut(shortcut);
             }
-            await setAutostartEnabled(autoStart).catch(() => {});
-            await onSaveSettings({
-                shortcut,
-                resizeOption,
-                autoStart,
-                theme,
-            });
-            onNotify("설정이 저장되었습니다.", "success");
+            if (autoStartChanged) {
+                try {
+                    await setAutostartEnabled(autoStart);
+                } catch {
+                    autoStartFailed = true;
+                }
+            }
+            const effectiveAutoStart = autoStartFailed ? settings.autoStart : autoStart;
+            try {
+                await onSaveSettings({
+                    shortcut,
+                    resizeOption,
+                    autoStart: effectiveAutoStart,
+                    theme,
+                });
+            } catch (err) {
+                if (!shortcutChanged && !(autoStartChanged && !autoStartFailed)) {
+                    throw err;
+                }
+                const shortcutRestored = shortcutChanged
+                    ? await tryRestoreShortcut(settings.shortcut)
+                    : true;
+                let autoStartRestored = true;
+                if (autoStartChanged && !autoStartFailed) {
+                    try {
+                        await setAutostartEnabled(settings.autoStart);
+                    } catch {
+                        autoStartRestored = false;
+                    }
+                }
+                if (shortcutChanged) setShortcut(settings.shortcut);
+                if (autoStartChanged) setAutoStart(settings.autoStart);
+                const baseMessage = getErrorMessage(err, "설정 저장 실패");
+                let message = shortcutChanged
+                    ? withShortcutRollbackNote(baseMessage, shortcutRestored)
+                    : baseMessage;
+                if (autoStartChanged && !autoStartFailed && !autoStartRestored) {
+                    message +=
+                        " 자동 실행 설정 복원에도 실패했습니다. Windows 시작 프로그램 설정을 확인해주세요.";
+                }
+                throw new Error(message);
+            }
+            if (autoStartFailed) {
+                setAutoStart(settings.autoStart);
+            }
+            onNotify(
+                autoStartFailed
+                    ? "설정이 저장되었습니다. 자동 실행 설정은 적용되지 않았습니다."
+                    : "설정이 저장되었습니다.",
+                "success"
+            );
             onClose();
         } catch (err) {
-            const message =
-                err instanceof Error && err.message
-                    ? err.message
-                    : typeof err === "string" && err.trim().length > 0
-                      ? err
-                      : "설정 저장 실패";
+            const message = getErrorMessage(err, "설정 저장 실패");
             onNotify(message, "error");
         } finally {
             setSaving(false);
+        }
+    };
+
+    const handleExportBackupClick = async () => {
+        setExporting(true);
+        try {
+            await onExportBackup();
+        } catch (err) {
+            onNotify(getErrorMessage(err, "백업 내보내기 실패"), "error");
+        } finally {
+            setExporting(false);
+        }
+    };
+
+    const handlePickBackupClick = async () => {
+        setPicking(true);
+        try {
+            const picked = await onPickBackupFile();
+            if (picked) {
+                setImportPreview(picked);
+            }
+        } catch (err) {
+            onNotify(getErrorMessage(err, "백업 파일을 읽지 못했습니다."), "error");
+        } finally {
+            setPicking(false);
+        }
+    };
+
+    const handleApplyBackupClick = async (mode: BackupImportMode) => {
+        if (!importPreview) return;
+        setApplying(true);
+        try {
+            await onApplyBackupImport(importPreview.backup, mode);
+            onClose();
+        } catch (err) {
+            onNotify(getErrorMessage(err, "백업 가져오기 실패"), "error");
+        } finally {
+            setApplying(false);
         }
     };
 
@@ -246,7 +374,14 @@ export function SettingsModal({
     };
 
     return (
-        <div className="dc-ke-modal-backdrop" onClick={onClose}>
+        <div
+            className="dc-ke-modal-backdrop"
+            onClick={e => {
+                e.preventDefault();
+                if (busyRef.current) return;
+                onClose();
+            }}
+        >
             <div
                 ref={modalRef}
                 className="dc-ke-modal"
@@ -261,7 +396,11 @@ export function SettingsModal({
                         type="button"
                         className="dc-ke-icon-btn"
                         aria-label="설정 닫기"
-                        onClick={onClose}
+                        disabled={busy}
+                        onClick={() => {
+                            if (busyRef.current) return;
+                            onClose();
+                        }}
                     >
                         ✕
                     </button>
@@ -406,6 +545,82 @@ export function SettingsModal({
                     </div>
 
                     <div className="dc-ke-field">
+                        <span id="dc-backup-label">백업 및 가져오기</span>
+                        <div className="dc-ke-cache-row" role="group" aria-labelledby="dc-backup-label">
+                            <span className="dc-ke-row-desc">
+                                팩 목록·즐겨찾기·최근 사용·설정을 JSON 파일로 백업하거나 복원합니다.
+                                콘 이미지는 복원 후 다시 불러옵니다.
+                            </span>
+                            <div className="dc-ke-btn-group">
+                                <button
+                                    type="button"
+                                    className="dc-ke-btn secondary"
+                                    disabled={busy || recording}
+                                    onClick={() => void handleExportBackupClick()}
+                                >
+                                    {exporting ? "내보내는 중..." : "내보내기"}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="dc-ke-btn secondary"
+                                    disabled={busy || recording}
+                                    onClick={() => void handlePickBackupClick()}
+                                >
+                                    {picking ? "파일 읽는 중..." : "가져오기"}
+                                </button>
+                            </div>
+                        </div>
+                        {importPreview && (
+                            <div className="dc-ke-backup-confirm">
+                                <div className="dc-ke-backup-summary">
+                                    팩 {importPreview.counts.packs}개 (콘 {importPreview.counts.items}개) ·
+                                    즐겨찾기 {importPreview.counts.favorites}개 · 최근 사용{" "}
+                                    {importPreview.counts.recent}개
+                                    <br />
+                                    내보낸 시각 {formatExportedAt(importPreview.backup.exportedAt)}
+                                    {importPreview.backup.appVersion
+                                        ? ` · v${importPreview.backup.appVersion}`
+                                        : ""}
+                                </div>
+                                {importPreview.counts.packs === 0 && (
+                                    <div className="dc-ke-backup-warning">
+                                        팩이 0개인 백업입니다. 덮어쓰면 모든 팩이 삭제됩니다.
+                                    </div>
+                                )}
+                                <div className="dc-ke-btn-group">
+                                    <button
+                                        type="button"
+                                        className="dc-ke-btn"
+                                        disabled={busy || recording}
+                                        onClick={() => void handleApplyBackupClick("merge")}
+                                    >
+                                        {applying ? "복원 중..." : "병합 (기존 유지)"}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="dc-ke-btn danger"
+                                        disabled={busy || recording}
+                                        onClick={() => void handleApplyBackupClick("overwrite")}
+                                    >
+                                        {applying ? "복원 중..." : "덮어쓰기 (전체 교체)"}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="dc-ke-btn secondary"
+                                        disabled={busy}
+                                        onClick={() => {
+                                            if (busyRef.current) return;
+                                            setImportPreview(null);
+                                        }}
+                                    >
+                                        취소
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="dc-ke-field">
                         <span id="dc-update-label">앱 업데이트</span>
                         <div className="dc-ke-cache-row" role="group" aria-labelledby="dc-update-label">
                             <span className="dc-ke-row-desc">
@@ -425,13 +640,21 @@ export function SettingsModal({
                 </div>
 
                 <div className="dc-ke-modal-footer">
-                    <button type="button" className="dc-ke-btn secondary" onClick={onClose}>
+                    <button
+                        type="button"
+                        className="dc-ke-btn secondary"
+                        disabled={busy}
+                        onClick={() => {
+                            if (busyRef.current) return;
+                            onClose();
+                        }}
+                    >
                         닫기
                     </button>
                     <button
                         type="button"
                         className="dc-ke-btn"
-                        disabled={saving}
+                        disabled={saving || busy}
                         onClick={() => void handleSave()}
                     >
                         {saving ? "저장 중..." : "저장"}

@@ -53,6 +53,7 @@ pub fn run() {
             show_overlay_at_cursor(app);
         }))
         .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -108,6 +109,8 @@ pub fn run() {
             open_arca_login,
             get_arca_login_status,
             logout_arca,
+            commands::backup::read_backup_file,
+            commands::backup::write_backup_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

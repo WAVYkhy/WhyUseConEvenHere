@@ -9,6 +9,7 @@
     "core:window:allow-start-resize-dragging",
     "global-shortcut:default",
     "store:default",
+    "dialog:default",
     "updater:default",
     "process:default"
   ]

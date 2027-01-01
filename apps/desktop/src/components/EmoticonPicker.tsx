@@ -1,6 +1,7 @@
 import {
     addRecentKey,
     type AppSettings,
+    clearBinaryCache,
     DEFAULT_APP_SETTINGS,
     deleteCachedBlobsByPrefix,
     type EmoticonItem,
@@ -18,17 +19,35 @@ import {
     type ResizeOption,
     toggleFavoriteKey,
 } from "@discordcon/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import {
+    type BackupFile,
+    type BackupImportMode,
+    type BackupImportPreview,
+    countBackupItems,
+    createBackupFile,
+    makeBackupFileName,
+    mergeBackupData,
+    parseBackupFile,
+    withShortcutRollbackNote,
+} from "../backup/backupFormat";
+import { openBackupFile, saveBackupFile } from "../adapters/backupFile";
 import {
     copyMediaToClipboard,
     hideOverlayWindow,
     isTauriRuntime,
     registerOverlayShortcut,
+    setAutostartEnabled,
     tauriBridge,
 } from "../adapters/tauriBridge";
-import { tauriStorage } from "../adapters/tauriStorage";
+import {
+    saveAllState,
+    saveMetadataState,
+    tauriStorage,
+} from "../adapters/tauriStorage";
 import { checkAndAutoInstallUpdate } from "../adapters/updater";
 import { beginResizeDrag, startWindowSizeTracking } from "../adapters/windowSize";
 import { AddPackPanel, PackBar } from "./PackManager";
@@ -45,6 +64,15 @@ function getErrorMessage(err: unknown, fallback: string): string {
     if (err instanceof Error && err.message) return err.message;
     if (typeof err === "string" && err.trim().length > 0) return err;
     return fallback;
+}
+
+async function tryRestoreShortcut(shortcut: string): Promise<boolean> {
+    try {
+        await registerOverlayShortcut(shortcut);
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 function PackTabThumb({
@@ -681,6 +709,141 @@ export function EmoticonPicker() {
         await tauriStorage.saveSettings(next);
     };
 
+    const handleExportBackup = useCallback(async () => {
+        try {
+            const appVersion = isTauriRuntime() ? await getVersion().catch(() => null) : null;
+            const file = createBackupFile({ packs, recent, favorites, settings }, appVersion);
+            const text = JSON.stringify(file, null, 2);
+            const result = await saveBackupFile(makeBackupFileName(new Date()), text);
+            if (result === "saved") {
+                notify("백업 파일을 저장했습니다.", "success");
+            }
+        } catch (err) {
+            notify(getErrorMessage(err, "백업 내보내기 실패"), "error");
+        }
+    }, [packs, recent, favorites, settings, notify]);
+
+    const handlePickBackupFile = useCallback(async (): Promise<BackupImportPreview | null> => {
+        const picked = await openBackupFile();
+        if (picked.status === "cancelled") return null;
+        const parsed = parseBackupFile(picked.text);
+        if (!parsed.ok) {
+            throw new Error(parsed.error);
+        }
+        return { backup: parsed.backup, counts: countBackupItems(parsed.backup.data) };
+    }, []);
+
+    const handleApplyBackupImport = useCallback(
+        async (backup: BackupFile, mode: BackupImportMode) => {
+            if (mode === "merge") {
+                const merged = mergeBackupData({ packs, recent, favorites }, backup.data);
+                const recentChanged =
+                    merged.recent.length !== recent.length ||
+                    merged.recent.some((key, index) => key !== recent[index]);
+                const changed =
+                    merged.stats.addedPacks > 0 ||
+                    merged.stats.addedItems > 0 ||
+                    merged.stats.addedFavorites > 0 ||
+                    recentChanged;
+                await saveMetadataState({
+                    packs: merged.packs,
+                    recent: merged.recent,
+                    favorites: merged.favorites,
+                });
+                setPacks(merged.packs);
+                setRecent(merged.recent);
+                setFavorites(merged.favorites);
+                if (!changed) {
+                    notify("병합할 새 항목이 없습니다.", "info");
+                } else {
+                    notify(
+                        `백업을 병합했습니다. (새 팩 ${merged.stats.addedPacks}개, 새 콘 ${merged.stats.addedItems}개, 즐겨찾기 ${merged.stats.addedFavorites}개 추가)`,
+                        "success"
+                    );
+                }
+                return;
+            }
+
+            const next = backup.data;
+            const shortcutChanged = next.settings.shortcut !== settings.shortcut;
+            if (shortcutChanged) {
+                try {
+                    await registerOverlayShortcut(next.settings.shortcut);
+                } catch (err) {
+                    const restored = await tryRestoreShortcut(settings.shortcut);
+                    throw new Error(
+                        withShortcutRollbackNote(getErrorMessage(err, "단축키 등록 실패"), restored)
+                    );
+                }
+            }
+
+            const autoStartChanged = next.settings.autoStart !== settings.autoStart;
+            let autoStartFailed = false;
+            if (autoStartChanged) {
+                try {
+                    await setAutostartEnabled(next.settings.autoStart);
+                } catch {
+                    autoStartFailed = true;
+                }
+            }
+            const effective: BackupFile["data"] = autoStartFailed
+                ? { ...next, settings: { ...next.settings, autoStart: settings.autoStart } }
+                : next;
+
+            try {
+                await saveAllState(effective);
+            } catch (err) {
+                const shortcutRestored = shortcutChanged
+                    ? await tryRestoreShortcut(settings.shortcut)
+                    : true;
+                let autoStartRestored = true;
+                if (autoStartChanged && !autoStartFailed) {
+                    try {
+                        await setAutostartEnabled(settings.autoStart);
+                    } catch {
+                        autoStartRestored = false;
+                    }
+                }
+                const baseMessage = getErrorMessage(err, "백업 저장 실패");
+                let message = shortcutChanged
+                    ? withShortcutRollbackNote(baseMessage, shortcutRestored)
+                    : baseMessage;
+                if (autoStartChanged && !autoStartFailed && !autoStartRestored) {
+                    message +=
+                        " 자동 실행 설정 복원에도 실패했습니다. Windows 시작 프로그램 설정을 확인해주세요.";
+                }
+                throw new Error(message);
+            }
+
+            setPacks(effective.packs);
+            setRecent(effective.recent);
+            setFavorites(effective.favorites);
+            setSettings(effective.settings);
+            setResizeSize(effective.settings.resizeOption);
+            setActiveTab(prev =>
+                prev === "recent" || prev === "favorites" || prev === "add"
+                    ? prev
+                    : effective.packs.some(p => p.id === prev)
+                      ? prev
+                      : (effective.packs[0]?.id ?? "add")
+            );
+            try {
+                await clearBinaryCache();
+            } catch {
+                // Cache invalidation is best-effort; restored metadata stays applied.
+            }
+            const itemCount = effective.packs.reduce((total, pack) => total + pack.items.length, 0);
+            const base = `백업으로 복원했습니다. (팩 ${effective.packs.length}개, 콘 ${itemCount}개, 즐겨찾기 ${effective.favorites.length}개)`;
+            notify(
+                autoStartChanged && autoStartFailed
+                    ? `${base} 자동 실행 설정은 적용되지 않았습니다.`
+                    : base,
+                "success"
+            );
+        },
+        [packs, recent, favorites, settings, notify]
+    );
+
     const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
 
     const visibleEntries = useMemo(() => {
@@ -898,6 +1061,9 @@ export function EmoticonPicker() {
                 <SettingsModal
                     settings={settings}
                     onSaveSettings={handleSaveSettings}
+                    onExportBackup={handleExportBackup}
+                    onPickBackupFile={handlePickBackupFile}
+                    onApplyBackupImport={handleApplyBackupImport}
                     onClose={() => setSettingsOpen(false)}
                     onNotify={notify}
                 />

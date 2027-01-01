@@ -777,6 +777,30 @@ body,
     flex-shrink: 0;
 }
 
+.dc-ke-backup-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid var(--border-divider);
+    border-radius: 6px;
+    background: var(--bg-subtle);
+}
+
+.dc-ke-backup-summary {
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.dc-ke-backup-warning {
+    color: var(--danger, #d9534f);
+    line-height: 1.4;
+}
+
+.dc-ke-backup-confirm .dc-ke-btn-group {
+    flex-wrap: wrap;
+}
+
 .dc-ke-modal-footer {
     padding: 10px 14px;
     background: var(--bg-subtle);

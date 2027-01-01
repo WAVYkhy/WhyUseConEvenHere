@@ -172,3 +172,49 @@ export async function saveWindowSize(size: WindowSizePreference): Promise<void> 
     if (!isTauriRuntime()) return;
     await enqueueWrite(store => store.set(WINDOW_SIZE_KEY, size));
 }
+
+export interface MetadataState {
+    packs: EmoticonPack[];
+    recent: string[];
+    favorites: string[];
+}
+
+export interface FullState extends MetadataState {
+    settings: AppSettings;
+}
+
+export async function saveMetadataState(state: MetadataState): Promise<void> {
+    const packs = dedupePacks(state.packs);
+    const recent = dedupeKeys(state.recent).slice(0, MAX_RECENT);
+    const favorites = dedupeKeys(state.favorites);
+    if (!isTauriRuntime()) {
+        writeBrowserJson(PACKS_KEY, packs);
+        writeBrowserJson(RECENT_KEY, recent);
+        writeBrowserJson(FAVORITES_KEY, favorites);
+        return;
+    }
+    await enqueueWrite(async store => {
+        await store.set(PACKS_KEY, packs);
+        await store.set(RECENT_KEY, recent);
+        await store.set(FAVORITES_KEY, favorites);
+    });
+}
+
+export async function saveAllState(state: FullState): Promise<void> {
+    const packs = dedupePacks(state.packs);
+    const recent = dedupeKeys(state.recent).slice(0, MAX_RECENT);
+    const favorites = dedupeKeys(state.favorites);
+    if (!isTauriRuntime()) {
+        writeBrowserJson(PACKS_KEY, packs);
+        writeBrowserJson(RECENT_KEY, recent);
+        writeBrowserJson(FAVORITES_KEY, favorites);
+        writeBrowserJson(SETTINGS_KEY, state.settings);
+        return;
+    }
+    await enqueueWrite(async store => {
+        await store.set(PACKS_KEY, packs);
+        await store.set(RECENT_KEY, recent);
+        await store.set(FAVORITES_KEY, favorites);
+        await store.set(SETTINGS_KEY, state.settings);
+    });
+}
